@@ -1832,9 +1832,21 @@ fn create() -> windows::core::Result<Host> {
         if crate::slfg::backend_streamline() {
             crate::slfg::init();
         }
+        #[cfg(feature = "raytracing-preview")]
+        {
+            let result = crate::rt_preview::enable_experimental();
+            if result < 0 {
+                tracing::warn!(hresult = format_args!("{result:#x}"), "ray tracing preview could not be enabled; device creation may still fail if the preview runtime cannot load");
+            }
+        }
         let mut device: Option<ID3D12Device> = None;
         D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device)?;
         let device = device.ok_or_else(windows::core::Error::empty)?;
+        #[cfg(feature = "raytracing-preview")]
+        {
+            let (result, supported) = crate::rt_preview::check_supported(&device);
+            tracing::info!(hresult = format_args!("{result:#x}"), supported, "clustered geometry and partitioned TLAS capability");
+        }
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
