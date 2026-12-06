@@ -16,12 +16,14 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The version of the runtime in `D3D12\` (`D3D12_SDK_VERSION` of package
-/// 1.620.2), or what [`choose`] puts in its place before Direct3D 12 is
-/// loaded. (An atomic: the same bytes as a `u32`, in memory that can be
+/// 1.620.2, or 1.722 for `raytracing-preview`), or what [`choose`] puts in its
+/// place before Direct3D 12 is loaded. (An atomic: the same bytes as a `u32`, in memory that can be
 /// written.)
 #[unsafe(no_mangle)]
 #[used]
-pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
+pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(DEFAULT_SDK_VERSION);
+
+const DEFAULT_SDK_VERSION: u32 = if cfg!(feature = "raytracing-preview") { 722 } else { 620 };
 
 /// Windows reads [`D3D12SDKVersion`] when `d3d12.dll` is loaded; `build.rs`
 /// has that load wait for its first use, so this, first thing in `main`,
@@ -33,7 +35,7 @@ pub static D3D12SDKVersion: AtomicU32 = AtomicU32::new(620);
 ///   are then made by element (that runtime has no `ID3D12Device15`).
 /// - no `D3D12\D3D12Core.dll` beside the program: Windows' own, in place
 ///   of a loader that makes no device.
-/// - a `D3D12Core.dll` there of another version than 620: that version
+/// - a `D3D12Core.dll` there of another version than the build default: that version
 ///   (asking for 620 of a 1.618 or 1.614 file makes Windows refuse
 ///   Direct3D 12 altogether, 0x887E0003).
 pub fn choose() {
@@ -44,7 +46,7 @@ pub fn choose() {
         (true, _) => (os_runtime(), "LARP_AGILITY=0"),
         (false, None) => (os_runtime(), "no D3D12\\D3D12Core.dll beside larp.exe"),
         (false, Some(None)) => (os_runtime(), "D3D12\\D3D12Core.dll is no Agility SDK runtime"),
-        (false, Some(Some(620))) => return,
+        (false, Some(Some(v))) if v == DEFAULT_SDK_VERSION => return,
         (false, Some(Some(v))) => (v, "the version of D3D12\\D3D12Core.dll"),
     };
     D3D12SDKVersion.store(version, Ordering::Relaxed);
@@ -136,6 +138,7 @@ mod tests {
     #[test]
     fn agility_runtimes_are_read_by_their_file_version() {
         assert_eq!(agility_version(&fixed(1, 620)), Some(620));
+        assert_eq!(agility_version(&fixed(1, 722)), Some(722));
         assert_eq!(agility_version(&fixed(1, 614)), Some(614));
     }
 

@@ -40,6 +40,7 @@ cc = "1"
 larp-shader = { workspace = true, features = ["host"] }
 
 [features]
+raytracing-preview = []
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []
 # NVIDIA's Aftermath (`aftermath.rs`): off in every build unless asked for.

@@ -17,6 +17,13 @@ use windows::core::PCSTR;
 use super::{Shader, Translated};
 use crate::host::host;
 
+// Translated shaders use SM 6.6 and cannot declare RayQuery's SM 6.9 flags.
+// This pipeline opt-in allows them to traverse the preview path's cluster BLASes.
+// Older drivers ignore this flag; the default build keeps its original flags.
+// https://microsoft.github.io/DirectX-Specs/d3d/Raytracing.html#rayquery-flags-on-pre-shader-model-69-shaders
+const HOST_PIPELINE_FLAGS: D3D12_PIPELINE_STATE_FLAGS =
+    D3D12_PIPELINE_STATE_FLAGS(if cfg!(feature = "raytracing-preview") { 0x100 } else { 0 });
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -763,9 +770,10 @@ impl HostPipeline {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
                 CS: code(0),
+                Flags: HOST_PIPELINE_FLAGS,
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "");
+            let name = super::blobs::name("compute", &root_blob, &[&code_bytes(&code(0))], "", HOST_PIPELINE_FLAGS.0);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -834,6 +842,7 @@ impl HostPipeline {
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
+                HOST_PIPELINE_FLAGS.0,
             );
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
@@ -911,6 +920,7 @@ impl HostPipeline {
             RTVFormats: g.targets.RTFormats,
             DSVFormat: g.depth_format,
             SampleDesc: g.samples,
+            Flags: HOST_PIPELINE_FLAGS,
             ..Default::default()
         };
         // A pipeline with the geometry stage has a name of its own on
@@ -921,12 +931,14 @@ impl HostPipeline {
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1)), &gs[..]],
                 &state,
+                HOST_PIPELINE_FLAGS.0,
             ),
             None => super::blobs::name(
                 "graphics",
                 &root_blob,
                 &[&code_bytes(&code(0)), &code_bytes(&code(1))],
                 &state,
+                HOST_PIPELINE_FLAGS.0,
             ),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
@@ -1121,6 +1133,7 @@ fn graphics_depth_bounds_pipeline(
         targets: Sub<D3D12_RT_FORMAT_ARRAY>,
         dsv: Sub<DXGI_FORMAT>,
         samples: Sub<DXGI_SAMPLE_DESC>,
+        flags: Sub<D3D12_PIPELINE_STATE_FLAGS>,
     }
     #[repr(C)]
     struct StreamGs {
@@ -1145,6 +1158,7 @@ fn graphics_depth_bounds_pipeline(
         targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
         dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, d.DSVFormat),
         samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, d.SampleDesc),
+        flags: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, d.Flags),
     };
     if d.GS.pShaderBytecode.is_null() {
         let mut stream = base;
@@ -1189,6 +1203,7 @@ fn mesh_pipeline(
         dsv: Sub<DXGI_FORMAT>,
         samples: Sub<DXGI_SAMPLE_DESC>,
         topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+        flags: Sub<D3D12_PIPELINE_STATE_FLAGS>,
     }
     let build = |depth: Sub<_>| {
         let mut stream = Stream {
@@ -1202,6 +1217,7 @@ fn mesh_pipeline(
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+            flags: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, HOST_PIPELINE_FLAGS),
             topology: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
@@ -1221,6 +1237,7 @@ fn mesh_pipeline(
             targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, g.targets),
             dsv: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, g.depth_format),
             samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, g.samples),
+            flags: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, HOST_PIPELINE_FLAGS),
             topology: Sub(
                 D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY,
                 D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
