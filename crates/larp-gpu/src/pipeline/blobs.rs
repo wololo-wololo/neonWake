@@ -270,13 +270,34 @@ pub(crate) fn removal_note() -> String {
 
 /// A pipeline's name on disk: the hash of what its host
 /// description holds.
-pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str, flags: i32) -> String {
     let mut h = blake3::Hasher::new();
     for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
+    // Preserve existing cache names for pipelines with default flags. In particular,
+    // preview traversal flags must not reuse driver code compiled without the opt-in.
+    if flags != 0 {
+        h.update(b"pipeline flags");
+        h.update(&flags.to_le_bytes());
+    }
     h.finalize().to_hex()[..32].to_owned()
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::name;
+
+    #[test]
+    fn traversal_flags_separate_otherwise_identical_cached_pipelines() {
+        for kind in ["compute", "graphics", "graphics rectangles", "mesh triangles"] {
+            let standard = name(kind, b"root", &[b"shader"], "state", 0);
+            let clustered = name(kind, b"root", &[b"shader"], "state", 0x100);
+            assert_ne!(standard, clustered, "{kind}");
+            assert_eq!(clustered, name(kind, b"root", &[b"shader"], "state", 0x100));
+        }
+    }
 }
 
 /// The entry's file for the pipeline named `name` ([`name`], 32 hex

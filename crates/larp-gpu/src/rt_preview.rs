@@ -6,6 +6,9 @@
 //! `ID3D12DeviceRaytracing2`, `ID3D12CommandListRaytracing2`) directly through
 //! their ABI vtables without any C++ shim or preview header dependency.
 
+mod copy;
+pub(crate) use copy::{record_cluster_copy, record_ptlas_copy};
+
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -97,16 +100,39 @@ impl PtlasPlan {
     pub(crate) fn key(self) -> (u32, u32, u32, u32) {
         (self.flags & 0xC, self.cap, self.partitions, self.per_partition)
     }
+
+    /// A dirty diff is valid only for the same PTLAS storage and unchanged BLAS
+    /// contents. Identical instance descriptors do not imply identical BLAS bounds.
+    fn matches_previous(
+        self,
+        previous: Self,
+        previous_gpu: u64,
+        gpu: u64,
+        previous_blas_revision: u64,
+        blas_revision: u64,
+    ) -> bool {
+        self.key() == previous.key()
+            && previous_gpu == gpu
+            && previous_blas_revision == blas_revision
+    }
 }
 
 /// Previous PTLAS state retained on `Structure` for GPU dirty-diff incremental updates.
 #[derive(Clone)]
 pub(crate) struct PtlasPrev {
-    pub key: (u32, u32, u32, u32),
+    pub plan: PtlasPlan,
+    pub acceleration_structure_gpu: u64,
+    pub blas_revision: u64,
     pub count: u32,
     /// Resolved 64-byte instance buffer (`NON_PIXEL_SHADER_RESOURCE`) from the previous build.
     pub instances: ID3D12Resource,
     pub instances_gpu: u64,
+}
+
+impl PtlasPrev {
+    pub(crate) fn matches(&self, plan: PtlasPlan, gpu: u64, blas_revision: u64) -> bool {
+        plan.matches_previous(self.plan, self.acceleration_structure_gpu, gpu, self.blas_revision, blas_revision)
+    }
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -466,6 +492,10 @@ pub(crate) fn ptlas_partitioning(count: u32) -> Option<(u32, u32, u32)> {
 }
 
 pub(crate) fn plan_ptlas(device: &ID3D12Device, flags: u32, count: u32) -> Option<PtlasPlan> {
+    // PTLAS cannot produce compacted-size queries or traditional compact copies.
+    if flags & 0x2 != 0 {
+        return None;
+    }
     let (cap, partitions, per_partition) = ptlas_partitioning(count)?;
     let pt = RtasPartitionedTlasInputsDesc {
         flags: map_ptlas_flags(flags),
@@ -578,7 +608,9 @@ pub(crate) fn plan_cluster_blas(
     geometries: &[D3D12_RAYTRACING_GEOMETRY_DESC],
     triangles_of: impl Fn(&D3D12_RAYTRACING_GEOMETRY_DESC) -> u32,
 ) -> Option<ClusterPlan> {
-    if geometries.is_empty() {
+    // Cluster BLAS cannot be a standard update source or emit compacted sizes,
+    // including when the input came from a rehydrated guest structure.
+    if flags & (0x1 | 0x2 | 0x20) != 0 || geometries.is_empty() {
         return None;
     }
     let mut clusters = 0u32;
@@ -757,11 +789,10 @@ pub(crate) fn record_clas_batch(
     batch_result: u64,
     batch_scratch: u64,
     result_addrs: u64,
-    result_sizes: u64,
     args_gpu: u64,
     arg_count_gpu: u64,
 ) -> bool {
-    if batch_result == 0 || batch_scratch == 0 || result_addrs == 0 || result_sizes == 0 || args_gpu == 0 || arg_count_gpu == 0 {
+    if batch_result == 0 || batch_scratch == 0 || result_addrs == 0 || args_gpu == 0 || arg_count_gpu == 0 {
         return false;
     }
     let Some(cluster) = make_clas_desc(flags, source, clusters, max_tris, max_verts, total_tris, sum_verts, max_geom)
@@ -772,7 +803,6 @@ pub(crate) fn record_clas_batch(
         batch_result_data: batch_result,
         batch_scratch_data: batch_scratch,
         result_address_array: GpuVaAndStride { start_address: result_addrs, stride_in_bytes: 8 },
-        result_size_array: GpuVaAndStride { start_address: result_sizes, stride_in_bytes: 4 },
         indirect_argument_array: GpuVaAndStride {
             start_address: args_gpu,
             stride_in_bytes: size_of::<ClasTriArgs>() as u64,
@@ -802,7 +832,6 @@ pub(crate) fn record_cblas_batch(
     total_tris: u32,
     batch_scratch: u64,
     dest_addrs: u64,
-    result_sizes: u64,
     args_gpu: u64,
     arg_count_gpu: u64,
 ) -> bool {
@@ -812,7 +841,6 @@ pub(crate) fn record_cblas_batch(
         || max_clas_per_blas > total_clas
         || batch_scratch == 0
         || dest_addrs == 0
-        || result_sizes == 0
         || args_gpu == 0
         || arg_count_gpu == 0
     {
@@ -829,7 +857,6 @@ pub(crate) fn record_cblas_batch(
         batch_result_data: 0, // explicit destinations in result_address_array
         batch_scratch_data: batch_scratch,
         result_address_array: GpuVaAndStride { start_address: dest_addrs, stride_in_bytes: 8 },
-        result_size_array: GpuVaAndStride { start_address: result_sizes, stride_in_bytes: 4 },
         indirect_argument_array: GpuVaAndStride {
             start_address: args_gpu,
             stride_in_bytes: size_of::<CblasArgs>() as u64,
@@ -893,4 +920,43 @@ pub(crate) fn report_counts() -> (u64, u64, u64, u64, u64, u64, u64) {
         CLAS_TRIANGLES.load(Ordering::Relaxed),
         CLAS_FALLBACKS.load(Ordering::Relaxed),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan(count: u32) -> PtlasPlan {
+        let (cap, partitions, per_partition) = ptlas_partitioning(count).unwrap();
+        PtlasPlan { flags: 4, count, cap, partitions, per_partition, result_size: 4096, scratch_size: 4096 }
+    }
+
+    #[test]
+    fn ptlas_refreshes_bounds_after_in_place_blas_writes() {
+        let previous = plan(300);
+        assert!(previous.matches_previous(previous, 4096, 4096, 7, 7));
+        assert!(!previous.matches_previous(previous, 4096, 4096, 7, 8));
+    }
+
+    #[test]
+    fn ptlas_relocation_and_capacity_changes_require_a_full_build() {
+        let previous = plan(300);
+        assert!(!previous.matches_previous(previous, 4096, 8192, 7, 7));
+        assert!(!plan(513).matches_previous(previous, 4096, 4096, 7, 7));
+        assert!(plan(301).matches_previous(previous, 4096, 4096, 7, 7));
+        assert!(plan(257).matches_previous(previous, 4096, 4096, 7, 7));
+        let mut changed_flags = previous;
+        changed_flags.flags = 8;
+        assert!(!changed_flags.matches_previous(previous, 4096, 4096, 7, 7));
+    }
+
+    #[test]
+    fn ptlas_partitioning_bounds() {
+        assert_eq!(ptlas_partitioning(0), None);
+        assert_eq!(ptlas_partitioning(256), None);
+        assert_eq!(ptlas_partitioning(257), Some((512, 2, 256)));
+        assert_eq!(ptlas_partitioning(512), Some((512, 2, 256)));
+        assert_eq!(ptlas_partitioning(u32::MAX), None);
+    }
+
 }
