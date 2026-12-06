@@ -1,5 +1,6 @@
 //! XStore as an offline console answers it: the game's own licence is
-//! local and active (a full, owned game); the user owns no add-ons; what
+//! local and active (a full, owned game); the title's add-ons are owned
+//! unless `LARP_OWNED` says otherwise (see [`parse_owned`]); what
 //! needs the store service (catalog, consumables, purchase and update
 //! pages, collection ids, update checks) fails with the documented store
 //! network error.
@@ -141,18 +142,57 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// The title's add-ons by store id: the Ultimate Edition Upgrade and the
+/// Vice City Pack.
+const ADDONS: &[&str] = &["9PN4LLBR8RCH", "9PLVSSH8849X"];
+
+/// The store ids a `LARP_OWNED` value names as owned: not set, empty or
+/// `all`, every one of [`ADDONS`]; `none`, none; otherwise the ids
+/// separated by commas, as the store names them.
+fn parse_owned(value: Option<&str>) -> Vec<String> {
+    let value = value.map(str::trim).unwrap_or_default();
+    if value.is_empty() || value.eq_ignore_ascii_case("all") {
+        return ADDONS.iter().map(|s| s.to_string()).collect();
+    }
+    if value.eq_ignore_ascii_case("none") {
+        return Vec::new();
+    }
+    value
+        .split(',')
+        .map(|s| s.trim().to_ascii_uppercase())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// The add-ons whose licences are valid ([`parse_owned`] of `LARP_OWNED`).
+fn owned_ids() -> &'static [String] {
+    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OWNED.get_or_init(|| {
+        let ids = parse_owned(std::env::var("LARP_OWNED").ok().as_deref());
+        tracing::info!(owned = ?ids, "store: add-ons owned (LARP_OWNED)");
+        ids
+    })
+}
+
+/// A durable's licence is valid if it is owned ([`owned_ids`]). Every id
+/// asked is logged once with the answer, so the ids a title asks for can be
+/// read from the log.
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = owned_ids().iter().any(|o| o.eq_ignore_ascii_case(&id));
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if !said.iter().any(|s| s.eq_ignore_ascii_case(&id)) {
+        said.push(id.to_string());
+        tracing::info!(store_id = %id, owned, "store: durable licence asked");
+    }
+    drop(said);
+    license_for(owned, block)
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
@@ -410,3 +450,18 @@ static VTABLE: Methods<76> = Methods([
     missing::<74> as *const (),              // 0x250
     product_page_ui_async as *const (),      // 0x258
 ]);
+
+#[cfg(test)]
+mod owned_tests {
+    use super::*;
+
+    #[test]
+    fn addons_are_owned_unless_larp_owned_says_otherwise() {
+        let all: Vec<String> = ADDONS.iter().map(|s| s.to_string()).collect();
+        assert_eq!(parse_owned(None), all);
+        assert_eq!(parse_owned(Some("")), all);
+        assert_eq!(parse_owned(Some(" All ")), all);
+        assert!(parse_owned(Some("none")).is_empty());
+        assert_eq!(parse_owned(Some(" 9pn4llbr8rch , ")), vec!["9PN4LLBR8RCH".to_string()]);
+    }
+}
