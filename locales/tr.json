@@ -4,6 +4,9 @@
   "aliases": ["tr-TR", "tr-CY"],
   "messages": {
     "advisor.nv_heap_fix": "[advisor] Yönetici PowerShell'de bir kez düzeltin: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_not_set": "[advisor] NVIDIA shader yığını olduğu gibi bırakıldı ({0}); Yönetici PowerShell'de ayarlayın: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_set": "[advisor] NVIDIA shader yığını {0} MiB olarak ayarlandı (\"Larp (shader heap)\" sürücü profilinde).",
+    "advisor.nv_heap_setting": "[advisor] NVIDIA shader yığını {0}: 0x887A0005 Device Lost çökmelerine karşı {1} MiB olarak ayarlanıyor (Yönetici istemini onaylayın; LARP_NV_HEAP=0 olduğu gibi bırakır).",
     "advisor.nv_heap_warn": "[advisor] NVIDIA shader yığını varsayılan 512 MiB (0x887A0005 Device Lost çökmelerine yol açabilir).",
     "advisor.ram_below_rated": "[advisor] Masaüstü RAM {0} MT/s hızında çalışıyor (nominal {1} MT/s — BIOS'ta XMP/EXPO kapalı görünüyor).",
     "look.console.about": "Başlığın gördüğü konsol (cihaz türü ve bellek): ayarlarını buna göre seçer. Bir sonraki başlatmada uygulanır; komut satırındaki --console önceliklidir.",

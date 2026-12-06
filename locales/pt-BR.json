@@ -4,6 +4,9 @@
   "aliases": ["pt"],
   "messages": {
     "advisor.nv_heap_fix": "[advisor] Corrija uma vez em um PowerShell de Administrador: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_not_set": "[advisor] Heap de shaders da NVIDIA mantido como estava ({0}); ajuste em um PowerShell de Administrador: larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_set": "[advisor] Heap de shaders da NVIDIA ajustado para {0} MiB (no perfil do driver \"Larp (shader heap)\").",
+    "advisor.nv_heap_setting": "[advisor] O heap de shaders da NVIDIA está em {0}: ajustando para {1} MiB contra falhas 0x887A0005 de perda de dispositivo (aceite o pedido de Administrador; LARP_NV_HEAP=0 o mantém como está).",
     "advisor.nv_heap_warn": "[advisor] O heap de shaders da NVIDIA está no padrão de 512 MiB (pode causar falhas 0x887A0005 de perda de dispositivo).",
     "advisor.ram_below_rated": "[advisor] A RAM de desktop está operando a {0} MT/s (especificada para {1} MT/s — XMP/EXPO parece estar desativado na BIOS).",
     "look.console.about": "O console que o jogo enxerga (tipo de dispositivo e memória): ele escolhe as configurações por ele. Aplicado na próxima inicialização; --console na linha de comando tem prioridade.",

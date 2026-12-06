@@ -4,6 +4,9 @@
   "aliases": ["fr-FR", "fr-CA", "fr-BE", "fr-CH", "fr-LU"],
   "messages": {
     "advisor.nv_heap_fix": "[advisor] Corrigez une fois depuis PowerShell administrateur : larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_not_set": "[advisor] Tas de shaders NVIDIA laissé tel quel ({0}) ; réglez-le depuis PowerShell administrateur : larp.exe nv-profile --mb 2048",
+    "advisor.nv_heap_set": "[advisor] Tas de shaders NVIDIA réglé à {0} Mio (dans le profil du pilote « Larp (shader heap) »).",
+    "advisor.nv_heap_setting": "[advisor] Le tas de shaders NVIDIA est à {0} : réglage à {1} Mio contre les plantages Device Lost 0x887A0005 (acceptez la demande administrateur ; LARP_NV_HEAP=0 le laisse tel quel).",
     "advisor.nv_heap_warn": "[advisor] Le tas de shaders NVIDIA est à 512 Mio par défaut (risque de plantage Device Lost 0x887A0005).",
     "advisor.ram_below_rated": "[advisor] La RAM fonctionne à {0} MT/s (nominale {1} MT/s — XMP/EXPO semble désactivé dans le BIOS).",
     "look.console.about": "La console vue par le titre (type d’appareil et mémoire) : il choisit ses réglages selon elle. Pris au prochain démarrage ; --console en ligne de commande est prioritaire.",
