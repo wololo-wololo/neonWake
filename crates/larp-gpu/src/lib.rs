@@ -16,6 +16,8 @@
 //! `present` (swap chain).
 
 mod submitzones;
+#[cfg(test)]
+mod testrand;
 pub mod framewaits;
 #[cfg(feature = "aftermath")]
 mod aftermath;
@@ -50,6 +52,9 @@ pub mod tableslots;
 pub mod bvh;
 pub mod dlss;
 pub mod dlssfg;
+/// The programs of the title's depth of field, listed; nothing acts on them yet.
+pub mod dof;
+pub mod mfg;
 pub mod slfg;
 pub mod ffx;
 pub mod fsr;
@@ -98,6 +103,8 @@ pub mod resource;
 pub mod root;
 pub mod rootsize;
 mod rt;
+#[cfg(feature = "raytracing-preview")]
+mod rt_preview;
 mod sampler;
 pub mod shader_cache;
 pub mod shader_replace;
@@ -131,7 +138,7 @@ pub mod wcdemand;
 mod writers;
 
 pub use host::{alt_enter, on_every_report, on_failure, on_frame_thread, on_report, set_borderless};
-pub use output_mode::set_present_size;
+pub use output_mode::{set_default_present_cap, set_present_size};
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call

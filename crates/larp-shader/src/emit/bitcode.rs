@@ -554,16 +554,8 @@ impl Module {
     /// one. dxil-spirv's structurizer never finished on a compute program
     /// with such a block.
     fn split_shared_latches(&mut self) {
-        let (rpo, _, idom) = self.analyze();
-        let dominates = |a: usize, mut b: usize| loop {
-            if a == b {
-                return true;
-            }
-            if b == 0 || idom[b] == usize::MAX {
-                return false;
-            }
-            b = idom[b];
-        };
+        let (rpo, _, idom, place) = self.analyze();
+        let dominates = |a, b| crate::ir::dominates(&idom, &place, a, b);
         for u in rpo {
             let Some(Term::CondBr(c, t, f)) = self.blocks[u].term else { continue };
             if t == f || !dominates(t, u) || !dominates(f, u) {
@@ -595,16 +587,8 @@ impl Module {
     /// on compute programs with such a header (the title's
     /// irradiance cache shading).
     fn unify_latches(&mut self) {
-        let (rpo, preds, idom) = self.analyze();
-        let dominates = |a: usize, mut b: usize| loop {
-            if a == b {
-                return true;
-            }
-            if b == 0 || idom[b] == usize::MAX {
-                return false;
-            }
-            b = idom[b];
-        };
+        let (rpo, preds, idom, place) = self.analyze();
+        let dominates = |a, b| crate::ir::dominates(&idom, &place, a, b);
         for &h in &rpo {
             let mut back: Vec<usize> = preds[h].iter().copied().filter(|&u| dominates(h, u)).collect();
             back.sort_unstable();
@@ -642,7 +626,7 @@ impl Module {
 
     /// Reverse postorder from the entry, predecessors, immediate dominators
     /// (Cooper, Harvey and Kennedy; `usize::MAX` for unreachable blocks).
-    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>) {
+    fn analyze(&self) -> (Vec<usize>, Vec<Vec<usize>>, Vec<usize>, Vec<usize>) {
         let n = self.blocks.len();
         let succs = |b: usize| successors(self.blocks[b].term);
         let mut seen = vec![false; n];
@@ -708,7 +692,7 @@ impl Module {
                 }
             }
         }
-        (rpo, preds, idom)
+        (rpo, preds, idom, order)
     }
 
     pub fn write(&self) -> Vec<u8> {

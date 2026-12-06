@@ -111,16 +111,7 @@ pub(super) fn find(p: &Program, st: &Structured, own_reads: &[Value]) -> Option<
         index[b] = k;
     }
     let idom = crate::ir::idoms(&p.blocks, &order, &index);
-    let dominates = |a: usize, mut b: usize| loop {
-        if a == b {
-            break true;
-        }
-        let d = idom.get(b).copied().unwrap_or(usize::MAX);
-        if d == b || d == usize::MAX {
-            break false;
-        }
-        b = d;
-    };
+    let dominates = |a: usize, b: usize| crate::ir::dominates(&idom, &index, a, b);
     let succ = |b: usize| -> Vec<usize> {
         match st.exits[b] {
             LaneExit::Jump(t) => vec![t],
