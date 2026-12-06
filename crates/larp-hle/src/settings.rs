@@ -169,18 +169,20 @@ pub(super) fn menu_open() -> bool {
     MENU_OPEN.load(Ordering::Relaxed)
 }
 
-/// Opt-in (`LARP_KEEP_GAME_TAA=1`) to keep the title's own TAA pass enabled
-/// when DLSS, FSR, or DittoSR is active instead of bypassing it.
+/// Whether the title's own TAA pass stays on while DLSS, FSR, or DittoSR is
+/// active ([`keep_taa_from`] of `LARP_KEEP_GAME_TAA`).
 fn keep_game_taa() -> bool {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    *KEEP.get_or_init(|| {
-        std::env::var("LARP_KEEP_GAME_TAA").is_ok_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1"
-                || trimmed.eq_ignore_ascii_case("true")
-                || trimmed.eq_ignore_ascii_case("on")
-                || trimmed.eq_ignore_ascii_case("yes")
-        })
+    *KEEP.get_or_init(|| keep_taa_from(std::env::var("LARP_KEEP_GAME_TAA").ok().as_deref()))
+}
+
+/// Kept unless the value is `0`, `false`, `off`, or `no`: the title's
+/// ray-traced lighting and shadows are noisy each frame and rely on its TAA
+/// to blend them; without it they stay grainy under DLSS or FSR (window light
+/// on floors, 2026-12-06).
+fn keep_taa_from(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| {
+        v == "0" || v.eq_ignore_ascii_case("false") || v.eq_ignore_ascii_case("off") || v.eq_ignore_ascii_case("no")
     })
 }
 
@@ -1067,7 +1069,7 @@ fn thread() -> String {
 mod tests {
     use larp_game::settings::{SETTINGS, Target, size_of};
 
-    use super::{effective_block_value, legacy_ui_size, parse};
+    use super::{effective_block_value, keep_taa_from, legacy_ui_size, parse};
 
     #[test]
     fn output_size_parses_exact_and_shorthand_presets() {
@@ -1099,15 +1101,22 @@ mod tests {
 
     #[test]
     fn taa_bypass_follows_external_upscaler_and_explicit_overrides() {
-        // Default TAA is bypassed to 0 when an external upscaler (DLSS/FSR/DittoSR) is active.
+        // With LARP_KEEP_GAME_TAA=0, TAA is bypassed to 0 when an external upscaler (DLSS/FSR/DittoSR) is active.
         assert_eq!(effective_block_value("taa", None, true, false), Some(0.0));
         // Title's own upscaler leaves TAA untouched so the title's default (1) applies.
         assert_eq!(effective_block_value("taa", None, false, false), None);
         // Explicit user choice (menu or options.ini) always wins over automatic bypass.
         assert_eq!(effective_block_value("taa", Some(1.0), true, false), Some(1.0));
         assert_eq!(effective_block_value("taa", Some(2.0), true, false), Some(2.0));
-        // LARP_KEEP_GAME_TAA=1 opt-out preserves the title's TAA pass even with external upscaling.
+        // Kept (the default) preserves the title's TAA pass even with external upscaling.
         assert_eq!(effective_block_value("taa", None, true, true), None);
+        // LARP_KEEP_GAME_TAA: kept unless set to an off value.
+        assert!(keep_taa_from(None));
+        assert!(keep_taa_from(Some("1")));
+        assert!(keep_taa_from(Some("")));
+        for off in ["0", "false", " OFF ", "no"] {
+            assert!(!keep_taa_from(Some(off)), "{off}");
+        }
         // Other settings are unaffected.
         assert_eq!(effective_block_value("sharpen", None, true, false), None);
     }
