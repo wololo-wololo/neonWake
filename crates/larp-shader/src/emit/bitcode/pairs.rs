@@ -182,7 +182,7 @@ impl Module {
         if (0..self.globals.len()).any(|g| self.globals[g].init.is_none() && own != Some(V::Global(g as u32))) {
             return Err(MEMORY);
         }
-        let (rpo, preds, _) = self.analyze();
+        let (rpo, preds, ..) = self.analyze();
         let n = self.blocks.len();
         let count = self.insts.len();
         // post-dominators: the reversed graph from an exit node behind every return
@@ -479,7 +479,7 @@ impl Module {
     /// instruction stands in one block. The rewrite's own check: a module that fails it is
     /// not written.
     fn well_formed(&self) -> Result<(), Why> {
-        let (rpo, preds, idom) = self.analyze();
+        let (rpo, preds, idom, order) = self.analyze();
         let mut place: Vec<Option<(usize, usize)>> = vec![None; self.insts.len()];
         for &b in &rpo {
             let blk = &self.blocks[b];
@@ -489,15 +489,7 @@ impl Module {
                 }
             }
         }
-        let dominates = |a: usize, mut b: usize| loop {
-            if a == b {
-                return true;
-            }
-            if b == 0 || idom[b] == usize::MAX {
-                return false;
-            }
-            b = idom[b];
-        };
+        let dominates = |a, b| crate::ir::dominates(&idom, &order, a, b);
         // `v` is there at the end of block `b`
         let at_end = |v: V, b: usize| match v {
             V::Inst(x) => place[x as usize].is_some_and(|(d, _)| dominates(d, b)),
