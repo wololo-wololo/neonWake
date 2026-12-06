@@ -47,3 +47,13 @@ pub(crate) fn opt_release_held() -> bool {
         "non-blocking release_held + bounded COM reaper",
     )
 }
+
+#[inline]
+pub(crate) fn opt_direct_heap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_DIRECT_HEAP",
+        "direct GPU_UPLOAD writes for fed graphics heap",
+    )
+}
