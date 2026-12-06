@@ -354,13 +354,17 @@ fn heap_unmap(apu: u32) -> Option<*mut u8> {
         .then(|| (host + (apu - start) as usize) as *mut u8)
 }
 
+fn heap_range_fits(size: usize, offset: usize, len: usize) -> bool {
+    offset.checked_add(len).is_some_and(|end| end <= size)
+}
+
 /// `len` bytes of title memory at a device address, if one heap block holds
 /// them all.
 fn heap_bytes<'a>(apu: u32, len: usize) -> Option<&'a mut [u8]> {
     let heap = lock(&HEAP);
     let (&start, &host) = heap.by_apu.range(..=apu).next_back()?;
     let offset = (apu - start) as usize;
-    (offset + len <= heap.blocks[&host].size)
+    heap_range_fits(heap.blocks[&host].size, offset, len)
         // SAFETY: inside a live heap block, which the title and the audio
         // hardware share like on the console.
         .then(|| unsafe { std::slice::from_raw_parts_mut((host + offset) as *mut u8, len) })
@@ -1463,6 +1467,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn heap_range_check_rejects_overflow_and_out_of_bounds() {
+        assert!(heap_range_fits(16, 8, 8));
+        assert!(heap_range_fits(16, 16, 0));
+        assert!(!heap_range_fits(16, 8, 9));
+        assert!(!heap_range_fits(16, usize::MAX - 7, 16));
+    }
+
+    #[test]
     fn audio_lock_is_off_until_asked() {
         assert!(!env_switch_on_value(None));
         assert!(!env_switch_on_value(Some("")));
@@ -1555,6 +1567,7 @@ mod tests {
     /// tests share the heap, so the counts are lower bounds.)
     #[test]
     fn heap_state_counts_each_heap() {
+        let _serial = lock(&CONTEXT_TESTS);
         let mut ptr = std::ptr::null_mut();
         assert_eq!(ApuAlloc(&mut ptr, std::ptr::null_mut(), 100, 64, 2), S_OK);
         let mut state = ApuHeapState::default();
