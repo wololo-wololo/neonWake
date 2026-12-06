@@ -221,6 +221,9 @@ fn main() -> Result<()> {
             if execute {
                 // Before anything that can pull a mod in (see `host_name::apply`).
                 let host = host_name::apply();
+                // Before the advisor, which would only warn about a small heap.
+                #[cfg(windows)]
+                nvprofile::ensure_heap();
                 advisor::check();
                 mods::load_all(host);
             }
