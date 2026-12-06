@@ -284,9 +284,9 @@ fn commit(
     Ok(())
 }
 
-/// The containers under a provider's root, by exact name; containers in
-/// the old one-file-per-blob layout are converted first.
-fn containers(root: &Path) -> Vec<(String, PathBuf)> {
+/// The newest version of each container under a provider's root, by exact
+/// name; containers in the old one-file-per-blob layout are converted first.
+fn containers(root: &Path) -> Vec<Version> {
     let mut out = Vec::new();
     for entry in std::fs::read_dir(root).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -298,15 +298,16 @@ fn containers(root: &Path) -> Vec<(String, PathBuf)> {
             let _ = std::fs::remove_dir_all(&path);
         } else if file.contains('~') {
             if let Ok(Some(v)) = current(&path) {
-                out.push((v.name, path));
+                out.push(v);
             }
         } else if let Some(name) = decode(&file)
             && let Some(dir) = migrate(root, &name, &path)
+            && let Ok(Some(v)) = current_named(&dir, &name)
         {
-            out.push((name, dir));
+            out.push(v);
         }
     }
-    out.sort();
+    out.sort_by(|a, b| (&a.name, &a.dir).cmp(&(&b.name, &b.dir)));
     out
 }
 
@@ -340,7 +341,6 @@ fn migrate(root: &Path, name: &str, old: &Path) -> Option<PathBuf> {
 fn used_bytes(root: &Path) -> u64 {
     containers(root)
         .iter()
-        .filter_map(|(name, dir)| current_named(dir, name).ok().flatten())
         .map(|v| v.sizes().iter().map(|(_, size)| size).sum::<u64>())
         .sum()
 }
@@ -607,15 +607,14 @@ pub struct BlobInfo {
     pub size: u32,
 }
 
-/// Calls `callback` with the information of each container that passes
-/// `keep` until it returns false; never under our lock (it may call us).
-fn report(root: &Path, keep: impl Fn(&str) -> bool, context: *mut c_void, callback: ContainerCallback) {
+/// Calls `callback` with the information of each container `find` gives
+/// until it returns false. `find` runs under our lock, the callback never
+/// (it may call us).
+fn report(find: impl FnOnce() -> Vec<Version>, context: *mut c_void, callback: ContainerCallback) {
     let infos: Vec<(CString, CString, u32, u64, i64)> = {
         let _saves = saves_lock();
-        containers(root)
+        find()
             .into_iter()
-            .filter(|(name, _)| keep(name))
-            .filter_map(|(name, dir)| current_named(&dir, &name).ok().flatten())
             .map(|v| {
                 let modified = std::fs::metadata(v.dir.join(MANIFEST))
                     .and_then(|m| m.modified())
@@ -726,7 +725,9 @@ extern "system" fn container_info(
     if !valid_container(&name) {
         return INVALID_CONTAINER_NAME;
     }
-    report(&p.root, |n| n == name, context, callback);
+    // This container's folder alone: the others are not read.
+    let find = || current_named(&container_dir(&p.root, &name), &name).ok().flatten().into_iter().collect();
+    report(find, context, callback);
     S_OK
 }
 
@@ -739,7 +740,7 @@ extern "system" fn enumerate_containers(
     let (Some(p), Some(callback)) = (get(provider), callback) else {
         return E_INVALIDARG;
     };
-    report(&p.root, |_| true, context, callback);
+    report(|| containers(&p.root), context, callback);
     S_OK
 }
 
@@ -970,3 +971,83 @@ static VTABLE: Methods<30> = Methods([
     submit_async as *const (),         // 0xe0
     submit_result as *const (),        // 0xe8
 ]);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fresh folder of the test's own under the system's temporary one.
+    struct Temp(PathBuf);
+
+    impl Temp {
+        fn new(name: &str) -> Temp {
+            let dir = std::env::temp_dir().join(format!("larp-xgamesave-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Temp(dir)
+        }
+    }
+
+    impl Drop for Temp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn save(root: &Path, name: &str, number: u64, blobs: &[(&str, &[u8])]) -> PathBuf {
+        let dir = container_dir(root, name);
+        let blobs: Vec<_> = blobs.iter().map(|(n, d)| (*n, Source::Data(d))).collect();
+        commit(&dir, number, name, "shown", &blobs).unwrap();
+        dir
+    }
+
+    extern "system" fn collect(info: *const ContainerInfo, context: *mut c_void) -> bool {
+        // SAFETY: `report` passes the info it built and our vector.
+        unsafe {
+            let info = &*info;
+            let name = std::ffi::CStr::from_ptr(info.name).to_string_lossy().into_owned();
+            (*context.cast::<Vec<(String, u32, u64)>>()).push((name, info.blob_count, info.total_size));
+        }
+        true
+    }
+
+    fn reported(find: impl FnOnce() -> Vec<Version>) -> Vec<(String, u32, u64)> {
+        let mut seen: Vec<(String, u32, u64)> = Vec::new();
+        report(find, (&raw mut seen).cast(), collect);
+        seen
+    }
+
+    #[test]
+    fn containers_come_newest_by_name_and_count_toward_the_quota() {
+        let root = Temp::new("list");
+        save(&root.0, "b", 1, &[("x", b"1234")]);
+        let a = save(&root.0, "a", 1, &[("old", b"123456789")]);
+        save(&root.0, "a", 2, &[("x", b"12"), ("y", b"345")]);
+        // The old layout: a folder named by the container, a file per blob.
+        let old = root.0.join(file_name("c"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join(file_name("z")), b"123456").unwrap();
+
+        let all = reported(|| containers(&root.0));
+        assert_eq!(all, [("a".into(), 2, 5), ("b".into(), 1, 4), ("c".into(), 1, 6)]);
+        assert_eq!(used_bytes(&root.0), 15);
+        assert!(!a.join("v1").exists(), "the older version is cleared away");
+        assert!(!old.exists(), "the old layout is converted");
+    }
+
+    #[test]
+    fn asking_for_one_container_reads_only_it() {
+        let root = Temp::new("one");
+        save(&root.0, "a", 1, &[("x", b"12")]);
+        let other = save(&root.0, "b", 1, &[("x", b"1")]);
+        // Reading a container clears an unfinished version of it away.
+        let unfinished = other.join("v2.new");
+        std::fs::create_dir_all(&unfinished).unwrap();
+        let one = |name: &str| {
+            reported(|| current_named(&container_dir(&root.0, name), name).ok().flatten().into_iter().collect())
+        };
+        assert_eq!(one("a"), [("a".into(), 1, 2)]);
+        assert_eq!(one("missing"), []);
+        assert!(unfinished.exists(), "another container was read");
+    }
+}

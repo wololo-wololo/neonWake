@@ -90,6 +90,8 @@ struct Ctx<'a> {
     /// Values an instruction reads, directly or through joins.
     live: HashSet<Value>,
     idom: Vec<usize>,
+    /// Each block's place in reverse postorder.
+    place: Vec<usize>,
     sections: Vec<HashMap<usize, wave::Section>>,
 }
 
@@ -225,6 +227,7 @@ impl Ctx<'_> {
             def,
             live,
             idom,
+            place: index,
             sections,
         }
     }
@@ -238,17 +241,8 @@ impl Ctx<'_> {
     }
 
     /// Whether block `a` dominates block `b`.
-    fn dominates(&self, a: usize, mut b: usize) -> bool {
-        loop {
-            if a == b {
-                return true;
-            }
-            let d = self.idom.get(b).copied().unwrap_or(usize::MAX);
-            if d == b || d == usize::MAX {
-                return false;
-            }
-            b = d;
-        }
+    fn dominates(&self, a: usize, b: usize) -> bool {
+        crate::ir::dominates(&self.idom, &self.place, a, b)
     }
 
     fn readers(&self, v: Value) -> Vec<(usize, usize)> {

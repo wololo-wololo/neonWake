@@ -1494,6 +1494,20 @@ pub(crate) fn idoms(blocks: &[Block], order: &[usize], index: &[usize]) -> Vec<u
     idom
 }
 
+/// Whether block `a` dominates block `b`, by each block's immediate dominator
+/// (the entry's is itself) and its place in reverse postorder (`usize::MAX`,
+/// as its dominator: not reached). A dominator comes before what it dominates,
+/// so the walk up from `b` stops at `a`'s place: of an edge forward, at once,
+/// not at the entry.
+pub(crate) fn dominates(idom: &[usize], place: &[usize], a: usize, mut b: usize) -> bool {
+    if place.get(b).is_some_and(|&p| p != usize::MAX) {
+        while place[b] > place[a] {
+            b = idom[b];
+        }
+    }
+    a == b
+}
+
 /// Node splitting, before SSA. While a loop is entered at several blocks
 /// (a compiler-rotated loop whose peeled first test jumps into its body),
 /// the entry first in reverse postorder stays the header, and another
@@ -2116,4 +2130,51 @@ fn add_regs(op: &Operand, lanes: u8, out: &mut Vec<Reg>) -> Result<(), ()> {
         Operand::Const(_) | Operand::Literal(_) | Operand::Attr { .. } => {}
     }
     Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn dominance_stopped_at_the_dominators_place_is_the_walk_to_the_entry() {
+    for seed in 0..3000 {
+        let mut r = crate::testrand::Rand::new(seed);
+        let n = 1 + r.below(30);
+        // Any graph, with blocks the entry does not reach.
+        let mut blocks: Vec<Block> = (0..n)
+            .map(|_| Block {
+                offset: 0,
+                insts: Vec::new(),
+                phis: Vec::new(),
+                preds: Vec::new(),
+                exit: match r.below(5) {
+                    0 => Exit::End,
+                    1 | 2 => Exit::Jump(r.below(n)),
+                    _ => Exit::Branch {
+                        taken: r.below(n),
+                        not_taken: r.below(n),
+                    },
+                },
+            })
+            .collect();
+        link(&mut blocks);
+        let order = reverse_postorder(&blocks);
+        let mut place = vec![usize::MAX; n];
+        for (k, &b) in order.iter().enumerate() {
+            place[b] = k;
+        }
+        let idom = idoms(&blocks, &order, &place);
+        let walked = |a: usize, mut b: usize| loop {
+            if a == b {
+                break true;
+            }
+            if idom[b] == b || idom[b] == usize::MAX {
+                break false;
+            }
+            b = idom[b];
+        };
+        for a in 0..n {
+            for b in 0..n {
+                assert_eq!(dominates(&idom, &place, a, b), walked(a, b), "seed {seed}: {a} over {b}");
+            }
+        }
+    }
 }

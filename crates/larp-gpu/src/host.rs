@@ -3858,6 +3858,45 @@ const LATE_MOST: usize = 256;
 /// (address, end).
 type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 
+/// Ranges (address, end) gathered under keys: the keys in the order first
+/// met, each key's ranges in the order theirs were, none twice. A submission
+/// declares thousands, mostly over again, so both are looked up, not scanned
+/// for.
+struct Gather<K, V> {
+    at: FastMap<K, usize>,
+    seen: FastSet<(usize, (usize, usize))>,
+    groups: Vec<(V, Vec<(usize, usize)>)>,
+}
+
+impl<K: Eq + std::hash::Hash, V> Gather<K, V> {
+    fn new() -> Self {
+        Gather { at: FastMap::default(), seen: FastSet::default(), groups: Vec::new() }
+    }
+
+    /// Adds `range` under `key`, whose group `value` names if it is new.
+    /// Whether the range is new there.
+    fn add(&mut self, key: K, value: impl FnOnce() -> V, range: (usize, usize)) -> bool {
+        let at = *self.at.entry(key).or_insert_with(|| {
+            self.groups.push((value(), Vec::new()));
+            self.groups.len() - 1
+        });
+        let new = self.seen.insert((at, range));
+        if new {
+            self.groups[at].1.push(range);
+        }
+        new
+    }
+}
+
+/// [`Gather`]ed per host copy.
+type PerCopy = Gather<*const crate::shadow::Shadow, std::sync::Arc<crate::shadow::Shadow>>;
+
+impl PerCopy {
+    fn of(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, range: (usize, usize)) -> bool {
+        self.add(std::sync::Arc::as_ptr(shadow), || shadow.clone(), range)
+    }
+}
+
 /// Per host copy, ranges (address, end) a submission's card copies wrote
 /// from another host copy ([`refresh_late`]), and that copy: kept closed
 /// to the copy's refreshes until the submission lands, with nothing put
@@ -3868,21 +3907,15 @@ type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::
 
 /// A submission's [`Closed`] ranges, from its lists' notes, each once.
 fn closed_ranges(runs: &[&HostList]) -> Vec<Closed> {
-    let mut out: Vec<Closed> = Vec::new();
+    use std::sync::Arc;
+    let mut out = Gather::new();
     for list in runs {
         for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let range = (*address, *address + *len);
-            match out.iter_mut().find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from)) {
-                Some((_, ranges, _)) => {
-                    if !ranges.contains(&range) {
-                        ranges.push(range);
-                    }
-                }
-                None => out.push((copy.clone(), vec![range], from.clone())),
-            }
+            out.add((Arc::as_ptr(copy), Arc::as_ptr(from)), || (copy.clone(), from.clone()), range);
         }
     }
-    out
+    out.groups.into_iter().map(|((copy, from), ranges)| (copy, ranges, from)).collect()
 }
 
 /// What flights' [`Closed`] ranges add to the line: (address, end) and
@@ -3919,22 +3952,21 @@ fn closed_in_line(closed: &[Closed]) -> impl Iterator<Item = (usize, usize, usiz
 /// still in the air declared it is said (`crate::shadow::RACE` 0), and
 /// ranges that were released twice are counted (1) either way.
 fn release(flight: &Flight) {
-    let mut all: Vec<Declared> = flight.back.clone();
-    for (shadow, ranges, _) in &flight.closed {
-        match all.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, list)) => {
-                for range in ranges {
-                    if list.contains(range) {
-                        let number = flight.number;
-                        crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
-                    } else {
-                        list.push(*range);
-                    }
-                }
-            }
-            None => all.push((shadow.clone(), ranges.clone())),
+    let mut all = PerCopy::new();
+    for (shadow, ranges) in &flight.back {
+        for &range in ranges {
+            all.of(shadow, range);
         }
     }
+    for (shadow, ranges, _) in &flight.closed {
+        for &range in ranges {
+            if !all.of(shadow, range) {
+                let number = flight.number;
+                crate::shadow::race(1, || format!("flight {number}: {range:x?} both written and closed, or closed twice"));
+            }
+        }
+    }
+    let all = all.groups;
     for (shadow, ranges) in &all {
         shadow.copy_back_done(ranges);
     }
@@ -5959,19 +5991,13 @@ fn late_line(frames: f64) {
     }
 }
 
-/// The ranges the shaders of `runs` may write, per host copy, as declared.
-/// One list's lock at a time: a submission may name a list twice.
-fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
-    let mut back: Vec<Declared> = Vec::new();
+/// The ranges the shaders of `runs` may write, per host copy `wanted`, as
+/// declared. One list's lock at a time: a submission may name a list twice.
+fn declared_writes(runs: &[&HostList], wanted: impl Fn(&crate::shadow::Shadow) -> bool) -> Vec<Declared> {
+    let mut back = PerCopy::new();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
-        let range = (address, address + len);
-        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, ranges)) => {
-                if !ranges.contains(&range) {
-                    ranges.push(range);
-                }
-            }
-            None => back.push((shadow.clone(), vec![range])),
+        if wanted(shadow) {
+            back.of(shadow, (address, address + len));
         }
     };
     for list in runs {
@@ -5985,7 +6011,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             add(shadow, *address, *len);
         }
     }
-    back
+    back.groups
 }
 
 /// After `list` has run: the texels its read-backs copied into host
@@ -7471,39 +7497,7 @@ impl Host {
         let _zone = larp_tracy::zone!("card_before: copies in the card's memory up");
         use std::sync::Arc;
         // The ranges this submission's shaders may write, per copy.
-        let mut declared: Vec<(Arc<crate::shadow::Shadow>, Vec<(usize, usize)>)> = Vec::new();
-        for list in runs {
-            for step in &list.deferred().copies {
-                if let Step::GpuWrite(shadow, address, len) = step
-                    && shadow.carded()
-                {
-                    let range = (*address, *address + *len);
-                    match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                        Some((_, ranges)) => {
-                            if !ranges.contains(&range) {
-                                ranges.push(range);
-                            }
-                        }
-                        None => declared.push((shadow.clone(), vec![range])),
-                    }
-                }
-            }
-            // What the list's card copies write ([`copy_late`]).
-            for (shadow, address, len) in list.card_declared.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-                if !shadow.carded() {
-                    continue;
-                }
-                let range = (*address, *address + *len);
-                match declared.iter_mut().find(|(s, _)| Arc::ptr_eq(s, shadow)) {
-                    Some((_, ranges)) => {
-                        if !ranges.contains(&range) {
-                            ranges.push(range);
-                        }
-                    }
-                    None => declared.push((shadow.clone(), vec![range])),
-                }
-            }
-        }
+        let declared = declared_writes(runs, |shadow| shadow.carded());
         // The compute flights in the air the sends below go behind
         // ([`Host::graphics_send`]): the newest, and the host copies they
         // name (`None`: one of them is not known). Taken before the order of
@@ -8352,22 +8346,15 @@ impl Host {
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
                 self.relay_card_back(&plans, fetch);
-                let mut back: Vec<Declared> = Vec::new();
+                let mut back = PerCopy::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
-                        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-                            Some((_, all)) => {
-                                for range in ranges {
-                                    if !all.contains(range) {
-                                        all.push(*range);
-                                    }
-                                }
-                            }
-                            None => back.push((shadow.clone(), ranges.clone())),
+                        for &range in ranges {
+                            back.of(shadow, range);
                         }
                     }
                 }
-                relay_hand_back(&back);
+                relay_hand_back(&back.groups);
                 // Only now, and flight by flight: a range another flight
                 // in the air declared too stays closed to refreshes.
                 for flight in &flights {
@@ -9537,7 +9524,7 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
-            let back = declared_writes(runs);
+            let back = declared_writes(runs, |_| true);
             let closed = closed_ranges(runs);
             let backs: Vec<(usize, usize)> = runs
                 .iter()
@@ -9735,7 +9722,7 @@ impl Host {
         if let Some(card) = &card {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
-        let back = declared_writes(runs);
+        let back = declared_writes(runs, |_| true);
         hand_back(&back);
         if let Some(card) = card {
             self.card_done(card);
@@ -14353,6 +14340,41 @@ fn pump() {
         while GetMessageW(&mut message, None, 0, 0).as_bool() {
             let _ = TranslateMessage(&message);
             DispatchMessageW(&message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testrand::Rand;
+
+    /// [`Gather`] against the scans it replaced: the same groups in the same
+    /// order, the same ranges in the same order, and the same said new.
+    #[test]
+    fn gathering_by_lookup_is_gathering_by_scan() {
+        for seed in 0..3000 {
+            let mut r = Rand::new(seed);
+            let (keys, places) = (1 + r.below(8), 1 + r.below(40));
+            let mut gathered: Gather<usize, usize> = Gather::new();
+            let mut scanned: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+            for _ in 0..r.below(300) {
+                let (key, from) = (r.below(keys), r.below(places));
+                let range = (from, from + r.below(3));
+                let new = match scanned.iter_mut().find(|g| g.0 == key) {
+                    Some((_, ranges)) if ranges.contains(&range) => false,
+                    Some((_, ranges)) => {
+                        ranges.push(range);
+                        true
+                    }
+                    None => {
+                        scanned.push((key, vec![range]));
+                        true
+                    }
+                };
+                assert_eq!(gathered.add(key, || key, range), new, "seed {seed}");
+            }
+            assert_eq!(gathered.groups, scanned, "seed {seed}");
         }
     }
 }

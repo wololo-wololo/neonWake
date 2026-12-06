@@ -320,16 +320,7 @@ pub(super) fn find(p: &Program, st: &Structured, all: &[bool]) -> Made {
         index[b] = n;
     }
     let idom = crate::ir::idoms(&p.blocks, &order, &index);
-    let dominates = |a: usize, mut b: usize| loop {
-        if a == b {
-            return true;
-        }
-        let d = idom.get(b).copied().unwrap_or(usize::MAX);
-        if d == b || d == usize::MAX {
-            return false;
-        }
-        b = d;
-    };
+    let dominates = |a: usize, b: usize| crate::ir::dominates(&idom, &index, a, b);
     let is_mask = |v: Value| st.masks.contains_key(&v) || st.highs.contains_key(&v);
     // where each value is written (program inputs: nowhere, before everything)
     let mut def: HashMap<Value, (usize, Option<usize>)> = HashMap::new();

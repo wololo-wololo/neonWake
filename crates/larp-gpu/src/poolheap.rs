@@ -285,6 +285,42 @@ fn kind(desc: &D3D12_RESOURCE_DESC) -> usize {
     }
 }
 
+/// What [`pack`] places: its bytes, the alignment of its offset, its heap.
+struct Packed {
+    size: u64,
+    alignment: u64,
+    heap: usize,
+}
+
+/// Largest first (of equal sizes the first given), each at the lowest aligned
+/// offset of its heap where everything placed that it would overlap shares a
+/// page with it. Returns the offsets, and per heap what lies in it as
+/// (from, to, which), in order of `from`: one sweep over that finds the
+/// offset, so placing all of them takes time in the square of their number.
+fn pack(ones: &[Packed], heaps: usize, shares: &[Vec<bool>]) -> (Vec<u64>, Vec<Vec<(u64, u64, usize)>>) {
+    let mut order: Vec<usize> = (0..ones.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(ones[i].size));
+    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps];
+    let mut offsets = vec![0u64; ones.len()];
+    for &i in &order {
+        let one = &ones[i];
+        let there = &mut placed[one.heap];
+        // No offset below `at` is free: it only moves past what is in the way.
+        let mut at = 0u64;
+        for &(from, to, j) in there.iter() {
+            if from >= at + one.size {
+                break;
+            }
+            if to > at && !shares[i][j] {
+                at = to.next_multiple_of(one.alignment);
+            }
+        }
+        offsets[i] = at;
+        there.insert(there.partition_point(|p| p.0 <= at), (at, at + one.size, i));
+    }
+    (offsets, placed)
+}
+
 /// The layout of reservation `range`, the pool's `placement`th, for
 /// `members` (module comment).
 fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: u64) -> Result<Layout, Why> {
@@ -352,31 +388,9 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
             }
         }
     }
-    // Largest first, each at the lowest offset (0, or the end of one
-    // placed) where everything placed that it would overlap shares a page
-    // with it.
-    let mut order: Vec<usize> = (0..ones.len()).collect();
-    order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), ones[i].address));
+    let sizes: Vec<_> = ones.iter().map(|o| Packed { size: o.size, alignment: o.alignment, heap: o.heap }).collect();
     let heaps_n = if one_heap { 1 } else { 3 };
-    let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps_n];
-    let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps_n];
-    let mut offsets = vec![0u64; ones.len()];
-    for &i in &order {
-        let one = &ones[i];
-        let there = &mut placed[one.heap];
-        let at = ends[one.heap]
-            .iter()
-            .map(|&end| end.next_multiple_of(one.alignment))
-            .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
-            .unwrap_or(0);
-        offsets[i] = at;
-        there.push((at, at + one.size, i));
-        let end = at + one.size;
-        let ends = &mut ends[one.heap];
-        if let Err(spot) = ends.binary_search(&end) {
-            ends.insert(spot, end);
-        }
-    }
+    let (offsets, placed) = pack(&sizes, heaps_n, &shares);
     let flags: [D3D12_HEAP_FLAGS; 3] = if one_heap {
         [D3D12_HEAP_FLAG_NONE; 3]
     } else {
@@ -487,4 +501,69 @@ pub(crate) fn report() {
         c[BUSY],
         c[NO_HEAP],
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testrand::Rand;
+
+    /// The packing [`pack`] replaced: every end placed so far tried, lowest
+    /// first, against everything placed.
+    fn tried(ones: &[Packed], heaps: usize, shares: &[Vec<bool>]) -> Vec<u64> {
+        let mut order: Vec<usize> = (0..ones.len()).collect();
+        order.sort_by_key(|&i| (std::cmp::Reverse(ones[i].size), i));
+        let mut placed: Vec<Vec<(u64, u64, usize)>> = vec![Vec::new(); heaps];
+        let mut ends: Vec<Vec<u64>> = vec![vec![0]; heaps];
+        let mut offsets = vec![0u64; ones.len()];
+        for &i in &order {
+            let one = &ones[i];
+            let there = &mut placed[one.heap];
+            let at = ends[one.heap]
+                .iter()
+                .map(|&end| end.next_multiple_of(one.alignment))
+                .find(|&at| there.iter().all(|&(from, to, j)| to <= at || from >= at + one.size || shares[i][j]))
+                .unwrap_or(0);
+            offsets[i] = at;
+            there.push((at, at + one.size, i));
+            if let Err(spot) = ends[one.heap].binary_search(&(at + one.size)) {
+                ends[one.heap].insert(spot, at + one.size);
+            }
+        }
+        offsets
+    }
+
+    #[test]
+    fn one_sweep_places_everything_where_trying_every_end_did() {
+        for seed in 0..4000 {
+            let mut r = Rand::new(seed);
+            let heaps = 1 + r.below(3);
+            let ones: Vec<Packed> = (0..r.below(40))
+                .map(|_| {
+                    let alignment = 1 << r.below(5);
+                    // Sizes not always multiples of the alignment.
+                    Packed { size: 1 + r.below(100) as u64, alignment, heap: r.below(heaps) }
+                })
+                .collect();
+            // Pages shared, from none to nearly all.
+            let often = 1 + r.below(8);
+            let mut shares = vec![vec![false; ones.len()]; ones.len()];
+            for i in 0..ones.len() {
+                for j in 0..i {
+                    let share = r.below(often) == 0;
+                    shares[i][j] = share;
+                    shares[j][i] = share;
+                }
+            }
+            let (offsets, placed) = pack(&ones, heaps, &shares);
+            assert_eq!(offsets, tried(&ones, heaps, &shares), "seed {seed}");
+            assert_eq!(placed.iter().map(Vec::len).sum::<usize>(), ones.len());
+            for (heap, there) in placed.iter().enumerate() {
+                assert!(there.is_sorted_by_key(|p| p.0));
+                for &(from, to, i) in there {
+                    assert_eq!((from, to - from, heap), (offsets[i], ones[i].size, ones[i].heap));
+                }
+            }
+        }
+    }
 }

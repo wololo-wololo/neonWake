@@ -224,6 +224,16 @@ struct Readers {
 }
 
 impl Readers {
+    /// The phis `v` is an argument of, once per argument it is.
+    pub(super) fn phis_of(&self, v: Value) -> &[Value] {
+        self.phis.get(&v).map_or(&[], Vec::as_slice)
+    }
+
+    /// The instructions that read `v`, in program order, each once.
+    pub(super) fn insts_of(&self, v: Value) -> &[Site] {
+        self.insts.get(&v).map_or(&[], Vec::as_slice)
+    }
+
     fn of(p: &Program, res: &Resources) -> Self {
         let mut r = Readers {
             phis: HashMap::new(),
@@ -238,7 +248,11 @@ impl Readers {
             }
             for (i, at) in block.insts.iter().enumerate() {
                 for &(_, v) in &at.reads {
-                    r.insts.entry(v).or_default().push((b, i));
+                    let sites = r.insts.entry(v).or_default();
+                    // (An instruction may read a value as several operands.)
+                    if sites.last() != Some(&(b, i)) {
+                        sites.push((b, i));
+                    }
                 }
             }
         }
@@ -4003,10 +4017,8 @@ impl<'a> Lower<'a> {
     /// waterfall loop keeps a descriptor's dwords per lane, reads the first
     /// lane's back and compares the lanes' with them.
     fn computed_with(&self, v: Value, depth: u32) -> bool {
-        self.x.p.blocks.iter().flat_map(|b| &b.insts).any(|i| {
-            if !i.reads.iter().any(|r| r.1 == v) {
-                return false;
-            }
+        self.readers.insts_of(v).iter().any(|&(b, i)| {
+            let i = &self.x.p.blocks[b].insts[i];
             let name = i.name();
             let moves = matches!(
                 name,
@@ -14721,4 +14733,75 @@ fn interp_mode(kind: Barycentric) -> Option<u8> {
         Barycentric::LinearSample => 7,
         Barycentric::PerspectivePullModel => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testrand::Rand;
+
+    /// A random program of moves, adds and compares with forward branches
+    /// over some of them, so values join in phis.
+    fn program(seed: u64) -> Program {
+        let mut r = Rand::new(seed);
+        let n = 4 + r.below(60);
+        let mut words: Vec<u32> = Vec::new();
+        for at in 0..n {
+            let (d, a, b) = (r.below(6) as u32, r.below(6) as u32, r.below(6) as u32);
+            words.push(match r.below(7) {
+                0 => 0xBE80_0300 | d << 16 | a,           // s_mov_b32
+                1 => 0x8000_0000 | d << 16 | b << 8 | a,  // s_add_u32
+                2 => 0x7E00_0200 | d << 17 | (256 + a),   // v_mov_b32
+                3 => 0x0600_0000 | d << 17 | b << 9 | (256 + a), // v_add_f32
+                4 => 0xBF06_0000 | b << 8 | a,            // s_cmp_eq_u32
+                // s_cbranch_scc0 forward, at most to the end.
+                _ => 0xBF84_0000 | r.below(n - at).min(7) as u32,
+            });
+        }
+        words.push(0xBF81_0000); // s_endpgm
+        let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        crate::ir::build(&code, false, 8).unwrap_or_else(|e| panic!("seed {seed}: {e:?}"))
+    }
+
+    /// The use index holds what a scan of the whole program for a value
+    /// finds, which is what the walks over it replaced.
+    #[test]
+    fn the_use_index_is_the_scan_of_the_whole_program() {
+        let (mut read, mut joined) = (0, 0);
+        for seed in 0..600 {
+            let p = program(seed);
+            let readers = Readers::of(&p, &Resources::default());
+            let values: HashSet<Value> = p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .flat_map(|i| i.reads.iter().chain(&i.writes))
+                .map(|r| r.1)
+                .collect();
+            for v in values {
+                let sites: Vec<Site> = p
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(b, block)| block.insts.iter().enumerate().map(move |(i, inst)| ((b, i), inst)))
+                    .filter(|(_, inst)| inst.reads.iter().any(|r| r.1 == v))
+                    .map(|(site, _)| site)
+                    .collect();
+                assert_eq!(readers.insts_of(v), sites, "seed {seed}: {v:?}");
+                let scanned: HashSet<Value> = p
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.phis)
+                    .filter(|phi| phi.args.contains(&v))
+                    .map(|phi| phi.value)
+                    .collect();
+                let indexed: HashSet<Value> = readers.phis_of(v).iter().copied().collect();
+                assert_eq!(indexed, scanned, "seed {seed}: {v:?}");
+                read += sites.len();
+                joined += scanned.len();
+            }
+        }
+        // (The programs do exercise both.)
+        assert!(read > 1000 && joined > 100, "{read} reads, {joined} joins");
+    }
 }

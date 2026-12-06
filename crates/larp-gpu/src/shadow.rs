@@ -685,6 +685,20 @@ pub(crate) fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> 
     out
 }
 
+/// [`outside`] of each of `ranges` (in order, apart) over one `skip`: `skip`
+/// is joined once, and each range looks at what overlaps it only.
+fn outside_each(ranges: &[(usize, usize)], skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    let skip = joined(skip);
+    ranges
+        .iter()
+        .flat_map(|&(from, to)| {
+            let first = skip.partition_point(|s| s.1 <= from);
+            let last = first + skip[first..].partition_point(|s| s.0 < to);
+            outside(from, to, skip[first..last].to_vec())
+        })
+        .collect()
+}
+
 /// Snapshot memory kept for reuse (already touched, so no page faults).
 static POOL: Mutex<Vec<Vec<u8>>> = Mutex::new(Vec::new());
 
@@ -2885,8 +2899,7 @@ impl Shadow {
         let (Some(&(from, _)), Some(&(_, to))) = (ranges.first(), ranges.last()) else {
             return (0, 0, 0);
         };
-        let busy = self.busy(from, to);
-        let free: Vec<(usize, usize)> = ranges.iter().flat_map(|&(lo, hi)| outside(lo, hi, busy.clone())).collect();
+        let free = outside_each(&ranges, self.busy(from, to));
         let mut copied = 0;
         for &(lo, hi) in &free {
             // Final ranges there (`crate::finals`): taken once per
@@ -4677,4 +4690,31 @@ pub(crate) fn near(va: u64) -> String {
         ));
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testrand::Rand;
+
+    #[test]
+    fn outside_each_is_outside_of_every_range() {
+        for seed in 0..5000 {
+            let mut r = Rand::new(seed);
+            let span = 4 + r.below(200);
+            let some = |r: &mut Rand| {
+                (0..r.below(24))
+                    .map(|_| {
+                        let from = r.below(span);
+                        // Empty and overlapping ranges among them.
+                        (from, from + r.below(12))
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let ranges = joined(some(&mut r).into_iter().filter(|a| a.0 < a.1).collect());
+            let skip = some(&mut r);
+            let plain: Vec<_> = ranges.iter().flat_map(|&(a, b)| outside(a, b, skip.clone())).collect();
+            assert_eq!(outside_each(&ranges, skip.clone()), plain, "seed {seed}: {ranges:?} without {skip:?}");
+        }
+    }
 }

@@ -138,6 +138,19 @@ pub fn defer(slot: u64) {
     send();
 }
 
+/// Stamps the slots that have waited their frames by `frame`. Oldest first,
+/// so the frames and the stamps rise along the queue, and those stamped
+/// already are its front: found by halving, not walked again at each free.
+fn stamp(q: &mut VecDeque<Waiting>, frame: u64, started: u64) {
+    let stamped = q.partition_point(|w| w.stamp != 0);
+    for w in q.range_mut(stamped..) {
+        if frame < w.frame + FRAMES {
+            break;
+        }
+        w.stamp = started.max(1);
+    }
+}
+
 /// Pushes the slots whose wait is over (module comment), each after the
 /// layer's hold on its host slot is ended; from [`defer`] and once a
 /// submission (`Host::submit`). The holds are ended outside the queue's
@@ -156,16 +169,7 @@ pub(crate) fn send() {
         if q.is_empty() {
             return;
         }
-        // Oldest first, so the frames and the stamps rise along the queue.
-        for w in q.iter_mut() {
-            if w.stamp != 0 {
-                continue;
-            }
-            if frame < w.frame + FRAMES {
-                break;
-            }
-            w.stamp = started.max(1);
-        }
+        stamp(&mut q, frame, started);
         while let Some(w) = q.front() {
             let over = q.len() > LIMIT;
             if !over && (w.stamp == 0 || finished < w.stamp) {
@@ -298,4 +302,56 @@ pub(crate) fn line(frames: f64) {
     }
     #[cfg(not(feature = "diagnostics"))]
     let _ = frames;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testrand::Rand;
+
+    /// The walk from the front that [`stamp`] replaced.
+    fn walked(q: &mut VecDeque<Waiting>, frame: u64, started: u64) {
+        for w in q.iter_mut() {
+            if w.stamp != 0 {
+                continue;
+            }
+            if frame < w.frame + FRAMES {
+                break;
+            }
+            w.stamp = started.max(1);
+        }
+    }
+
+    fn seen(q: &VecDeque<Waiting>) -> Vec<(u64, u64, u64)> {
+        q.iter().map(|w| (w.slot, w.frame, w.stamp)).collect()
+    }
+
+    #[test]
+    fn stamping_from_the_first_unstamped_slot_is_the_walk_from_the_front() {
+        for seed in 0..2000 {
+            let mut r = Rand::new(seed);
+            let (mut new, mut old) = (VecDeque::new(), VecDeque::new());
+            let (mut frame, mut started) = (0, 0);
+            for slot in 0..200 {
+                match r.below(6) {
+                    0 => frame += r.below(3) as u64,
+                    1 => started += r.below(3) as u64,
+                    // Pushed back to the pool: from the front only.
+                    2 => {
+                        new.pop_front();
+                        old.pop_front();
+                    }
+                    _ => {
+                        // Two threads may queue their frames out of order.
+                        let at = frame.saturating_sub(r.below(3) as u64);
+                        new.push_back(Waiting { slot, frame: at, stamp: 0 });
+                        old.push_back(Waiting { slot, frame: at, stamp: 0 });
+                    }
+                }
+                stamp(&mut new, frame, started);
+                walked(&mut old, frame, started);
+                assert_eq!(seen(&new), seen(&old), "seed {seed}");
+            }
+        }
+    }
 }

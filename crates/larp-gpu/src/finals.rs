@@ -371,6 +371,20 @@ pub(crate) enum Path {
     BySize,
 }
 
+/// Takes out of `h` the entries starting in `[from, to)` (`from < to`) that
+/// are of no range now: `generation` is that of the final range starting at an
+/// address, if one does. Only those entries are looked at.
+fn prune<T>(h: &mut BTreeMap<usize, (u64, T)>, from: usize, to: usize, generation: impl Fn(usize) -> Option<u64>) {
+    let gone: Vec<usize> = h
+        .range(from..to)
+        .filter(|&(&start, entry)| generation(start) != Some(entry.0))
+        .map(|(&start, _)| start)
+        .collect();
+    for start in gone {
+        h.remove(&start);
+    }
+}
+
 /// Brings `[from, to)` of a host copy up to date as far as final ranges
 /// go: the parts of final ranges the copy does not hold at their current
 /// generation are copied with `copy` (from title memory into the copy,
@@ -402,9 +416,8 @@ pub(crate) fn refresh(
     {
         let mut h = held.lock();
         // Entries of ranges no longer final, inside what is asked: gone.
-        h.retain(|&start, (generation, _)| {
-            !(from <= start && start < to)
-                || finals.iter().any(|f| f.start == start && f.generation == *generation)
+        prune(&mut h, from, to, |start| {
+            finals.binary_search_by_key(&start, |f| f.start).ok().map(|i| finals[i].generation)
         });
         let mut at = from;
         for f in &finals {
@@ -786,4 +799,30 @@ pub(crate) mod check {
 pub(crate) fn report(frames: f64) {
     crate::streamed::report(frames);
     crate::wcheap::report(frames);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testrand::Rand;
+
+    #[test]
+    fn pruning_the_range_asked_is_retaining_over_the_whole_map() {
+        for seed in 0..5000 {
+            let mut r = Rand::new(seed);
+            let entries = |r: &mut Rand| (0..r.below(20)).map(|_| (r.below(60), r.below(3) as u64)).collect::<Vec<_>>();
+            let held: BTreeMap<usize, (u64, ())> = entries(&mut r).into_iter().map(|(s, g)| (s, (g, ()))).collect();
+            // The final ranges meeting the request: apart, in order.
+            let finals: BTreeMap<usize, u64> = entries(&mut r).into_iter().collect();
+            let from = r.below(60);
+            let to = from + 1 + r.below(30);
+            let mut plain = held.clone();
+            plain.retain(|&start, (generation, _)| {
+                !(from <= start && start < to) || finals.iter().any(|(&s, g)| s == start && g == generation)
+            });
+            let mut new = held;
+            prune(&mut new, from, to, |start| finals.get(&start).copied());
+            assert_eq!(new, plain, "seed {seed}");
+        }
+    }
 }

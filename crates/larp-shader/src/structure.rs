@@ -215,15 +215,16 @@ impl Bools {
         vars.into_iter().map(|v| self.atoms[v as usize]).collect()
     }
 
+    /// The variables `b` tests, each once, in the order the walk meets them.
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let (mut seen, mut named) = (Set::default(), Set::default());
+        let (mut vars, mut stack) = (Vec::new(), vec![b]);
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            if named.insert(v) {
                 vars.push(v);
             }
             stack.extend([lo, hi]);
@@ -503,6 +504,20 @@ impl Bools {
         }
         b
     }
+}
+
+/// What guards each instruction of a block reached under `cond`, by the mask
+/// it runs under (`None`: none): no guard where reaching the block implies the
+/// mask, else the mask with what the condition decides taken as decided.
+/// Many instructions run under one mask, so each mask is worked out once.
+fn guards_under(b: &mut Bools, cond: Bool, masks: impl Iterator<Item = Option<Bool>>) -> Vec<Option<Bool>> {
+    let mut known = Map::default();
+    masks
+        .map(|exec| {
+            let e = exec?;
+            *known.entry(e).or_insert_with(|| (!b.implies(cond, e)).then(|| b.given(e, cond)))
+        })
+        .collect()
 }
 
 /// The lane booleans of a [`Bools`] in the opposite variable order, the latest atom at
@@ -1038,19 +1053,12 @@ impl<'a> Lanes<'a> {
             .iter()
             .enumerate()
             .map(|(n, block)| {
-                block
-                    .insts
-                    .iter()
-                    .zip(&execs[n])
-                    .map(|(inst, exec)| match (exec, &inst.fields) {
-                        (None, _)
-                        | (_, Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. }) => {
-                            None
-                        }
-                        (&Some(e), _) if b.implies(cond[n], e) => None,
-                        (&Some(e), _) => Some(b.given(e, cond[n])),
-                    })
-                    .collect()
+                // (Scalar instructions run whatever the mask.)
+                let masks = block.insts.iter().zip(&execs[n]).map(|(inst, &exec)| match inst.fields {
+                    Fields::Sop { .. } | Fields::Sopp { .. } | Fields::Smem { .. } => None,
+                    _ => exec,
+                });
+                guards_under(b, cond[n], masks)
             })
             .collect();
         let exits = blocks
@@ -1750,5 +1758,81 @@ fn check_reducible(p: &Program, order: &[usize], index: &[usize]) -> Result<(), 
             what: "irreducible control flow",
         }),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testrand::Rand;
+
+    /// Conditions built at random from `atoms` atoms, the same for the same
+    /// seed.
+    fn conditions(seed: u64, atoms: u32) -> (Bools, Vec<Bool>) {
+        let mut r = Rand::new(seed);
+        let mut b = Bools::new();
+        let mut made = vec![Bool::TRUE, Bool::FALSE];
+        for v in 0..atoms {
+            made.push(b.atom(Atom::Lane(Value(v)), v as usize));
+        }
+        for _ in 0..60 {
+            let (x, y) = (made[r.below(made.len())], made[r.below(made.len())]);
+            made.push(match r.below(4) {
+                0 => b.and(x, y),
+                1 => b.or(x, y),
+                2 => b.xor(x, y),
+                _ => b.not(x),
+            });
+        }
+        (b, made)
+    }
+
+    #[test]
+    fn variables_come_each_once_in_the_order_the_walk_meets_them() {
+        for seed in 0..400 {
+            let (b, made) = conditions(seed, 2 + (seed % 9) as u32);
+            for &c in &made {
+                let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![c]);
+                while let Some(x) = stack.pop() {
+                    let (v, lo, hi) = b.nodes[x.0 as usize];
+                    if v == TERMINAL || seen.contains(&x) {
+                        continue;
+                    }
+                    seen.push(x);
+                    if !vars.contains(&v) {
+                        vars.push(v);
+                    }
+                    stack.extend([lo, hi]);
+                }
+                assert_eq!(b.vars(c), vars, "seed {seed}");
+            }
+        }
+    }
+
+    /// [`guards_under`] against asking at every instruction: the same guards,
+    /// and the same node table after (the lowering reads nodes by number).
+    #[test]
+    fn a_guard_worked_out_once_per_mask_changes_nothing() {
+        for seed in 0..400 {
+            let (mut each, made) = conditions(seed, 6);
+            let (mut once, _) = conditions(seed, 6);
+            let mut r = Rand::new(seed + 1000);
+            for _block in 0..5 {
+                let cond = made[r.below(made.len())];
+                let some: Vec<Bool> = (0..3).map(|_| made[r.below(made.len())]).collect();
+                let masks: Vec<Option<Bool>> =
+                    (0..12).map(|_| (r.below(5) != 0).then(|| some[r.below(some.len())])).collect();
+                let plain: Vec<Option<Bool>> = masks
+                    .iter()
+                    .map(|&exec| {
+                        let e = exec?;
+                        (!each.implies(cond, e)).then(|| each.given(e, cond))
+                    })
+                    .collect();
+                assert_eq!(guards_under(&mut once, cond, masks.into_iter()), plain, "seed {seed}");
+            }
+            assert_eq!(once.nodes, each.nodes, "seed {seed}");
+            assert_eq!(once.overflow, each.overflow);
+        }
     }
 }
