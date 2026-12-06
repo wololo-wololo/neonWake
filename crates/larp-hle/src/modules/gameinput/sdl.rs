@@ -58,8 +58,10 @@ const TRIGGER_DOWN: i16 = 16384;
 const SDL_INIT_GAMEPAD: u32 = 0x2000;
 
 /// `SDL_GamepadButton` by position (south: Xbox A, PlayStation cross), and
-/// our bit for it. Not given to the title: guide, touchpad, paddles, misc.
-const BUTTONS: [(c_int, u32); 14] = [
+/// our bit for it. The touchpad's click is View too, as the HID reader has it
+/// (`playstation::BUTTONS`), and the PlayStation prompts draw View as the
+/// touchpad. Not given to the title: guide, paddles, misc.
+const BUTTONS: [(c_int, u32); 15] = [
     (0, A), // south
     (1, B), // east
     (2, X), // west
@@ -74,6 +76,7 @@ const BUTTONS: [(c_int, u32); 14] = [
     (12, DOWN),
     (13, LEFT),
     (14, RIGHT),
+    (20, VIEW), // SDL_GAMEPAD_BUTTON_TOUCHPAD: the touchpad's click
 ];
 /// `SDL_GamepadAxis`: left x and y, right x and y, left and right trigger.
 const AXES: usize = 6;

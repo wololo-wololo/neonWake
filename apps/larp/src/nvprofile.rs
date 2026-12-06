@@ -392,3 +392,89 @@ pub fn remove() -> Result<()> {
     }
     Ok(())
 }
+
+/// `run --execute`, before the title: NVIDIA's shader heap for this program at 2048 MiB (`LARP_NV_HEAP`: `1024`, or `0`
+/// to leave it alone). At the driver's 512 MiB the heap fills over a long play and the device is removed (`0x887A0005`).
+/// The size lives in a driver profile, which a driver install can drop, so each start reads it (no rights needed) and,
+/// when it is smaller, sets it by running `nv-profile --mb` as Administrator: one system prompt. No NVIDIA driver,
+/// a declined prompt or a failure leave it as it is, with a line in the log.
+pub fn ensure_heap() {
+    let want = match std::env::var("LARP_NV_HEAP").as_deref().map(str::trim) {
+        Ok("0" | "off") => return,
+        Ok("1024") => 1024,
+        Ok("2048") | Err(_) => 2048,
+        Ok(other) => {
+            eprintln!("[advisor] LARP_NV_HEAP={other}: 0, 1024 or 2048; 2048 used");
+            2048
+        }
+    };
+    let own = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .unwrap_or_else(|| "larp.exe".to_owned());
+    let Some(now) = query_heap_mb(&own) else { return };
+    if now.is_some_and(|mb| mb >= want) {
+        return;
+    }
+    let had = now.map_or_else(|| "not set (the driver's 512 MiB)".to_owned(), |mb| format!("{mb} MiB"));
+    eprintln!("{}", larp_core::i18n::format("advisor.nv_heap_setting", &[&had, &want]));
+    let why = match elevated_set(want) {
+        Ok(()) => match query_heap_mb(&own) {
+            Some(Some(mb)) if mb >= want => {
+                eprintln!("{}", larp_core::i18n::format("advisor.nv_heap_set", &[&mb]));
+                return;
+            }
+            _ => "the profile reads back unchanged".to_owned(),
+        },
+        Err(e) => format!("{e:#}"),
+    };
+    eprintln!("{}", larp_core::i18n::format("advisor.nv_heap_not_set", &[&why]));
+}
+
+/// `nv-profile --mb <mb>` by this program as Administrator (the system's prompt), waited for.
+fn elevated_set(mb: u32) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, INFINITE, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_HIDE;
+
+    /// `ERROR_CANCELLED`: the prompt was answered No.
+    const CANCELLED: u32 = 1223;
+    let wide = |s: &std::ffi::OsStr| s.encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let file = wide(std::env::current_exe().context("this program's path")?.as_os_str());
+    let verb = wide("runas".as_ref());
+    let params = wide(format!("nv-profile --mb {mb}").as_ref());
+    // SAFETY: all zeros is a valid SHELLEXECUTEINFOW: null pointers and handles, no flags.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = params.as_ptr();
+    info.nShow = SW_HIDE;
+    // SAFETY: info's strings are NUL-terminated and outlive the call.
+    if unsafe { ShellExecuteExW(&mut info) } == 0 {
+        // SAFETY: no other call in between.
+        let code = unsafe { GetLastError() };
+        if code == CANCELLED {
+            bail!("the Administrator prompt was declined");
+        }
+        bail!("could not start it as Administrator (error {code})");
+    }
+    if info.hProcess.is_null() {
+        bail!("no process to wait for");
+    }
+    let mut exit = 0u32;
+    // SAFETY: hProcess is the started process's handle (SEE_MASK_NOCLOSEPROCESS), ours to wait on and close.
+    unsafe {
+        WaitForSingleObject(info.hProcess, INFINITE);
+        GetExitCodeProcess(info.hProcess, &mut exit);
+        CloseHandle(info.hProcess);
+    }
+    if exit != 0 {
+        bail!("nv-profile --mb {mb} ended with {exit}");
+    }
+    Ok(())
+}
