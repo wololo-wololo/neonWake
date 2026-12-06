@@ -955,6 +955,12 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// Reports a completed frame window so `LARP_PIPELINE_WAIT_MS` only activates
+/// after the 3D scene has finished initial pipeline warm-up.
+pub(crate) fn note_frame_report(frames: f64, draws: f64, making: u64) {
+    make::note_frame_report(frames, draws, making);
+}
+
 /// Before the host device is made (`blobs::prepare_host`).
 pub(crate) fn prepare_host() {
     blobs::prepare_host();
