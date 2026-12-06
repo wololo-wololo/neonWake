@@ -31,7 +31,6 @@ Set these in `Larp\bin\launch.ps1` (or in your shell before running `larp.exe ru
 | `LARP_KEYBOARD_DRIVING` | `0`, `1` | `0` | Set `1` for keyboard driving: at the wheel W / S are gas / brake, Shift / Ctrl lean, right / left mouse buttons are LB / RB (build 1.0.2.1). Also `keyboard_driving` in `controls.ini`. |
 | `LARP_PROMPTS` | `auto`, `playstation`, `keys`, `xbox` | `auto` | In-game button icon style, chosen once at start. `auto` = key caps with `LARP_CONTROLS=mnk` or when no controller is connected, PlayStation symbols if a DualSense/DS4 is connected, otherwise Xbox; `keys` = PC keyboard key caps. |
 | `LARP_DS_TRIGGERS` | `0`, `1`, `2`, `3` | `0` (`1` in `launch.ps1`) | `1` enables DualSense adaptive triggers over USB & Bluetooth (and forwards the title's trigger effects and trigger rumble); `2` is a fixed strong-feedback test on both triggers, `3` the title's PlayStation preset demo. |
-| `LARP_DS_DRIVE` | `off`, `soft`, `medium` (or `1`), `strong` | `off` | Driving resistance on a DualSense where the title sets no trigger effect: R2 firms up towards full throttle, L2 takes the title's PlayStation brake curve. Felt on foot too. Works through SDL and the HID reader. |
 | `LARP_DS_LIGHTBAR` | `RRGGBB`/`#RRGGBB` hex, or `red`, `amber`/`orange`, `magenta`/`pink`, `white` | unset (no override) | Custom DualSense LED lightbar color (e.g. `FF0080`). Unset — like any unrecognised value, including `off` — sends no lightbar override at all (it does not command the LED off); the pad keeps its own colour. |
 
 ### Display, HDR, Upscaling & Frame Generation
