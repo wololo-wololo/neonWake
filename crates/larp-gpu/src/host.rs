@@ -2354,6 +2354,12 @@ pub(crate) struct HostList {
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
+    /// Direct-mapped fast cache of COM pointers already kept in `deferred.kept_ids`
+    /// so repeated `keep()` calls (PSOs, root signatures, heaps) skip locking `deferred`.
+    kept_lately: [std::sync::atomic::AtomicUsize; 64],
+    /// Direct-mapped fast cache of pure read-only texture uses (`(Arc::as_ptr & !0xF) | class`)
+    /// so repeated `uses()` calls on SRV textures skip locking `self.named`.
+    used_read_lately: [std::sync::atomic::AtomicU64; 64],
     /// Upload memory for data the list's draws make (expanded vertices),
     /// reused after a reset.
     scratch: Mutex<Scratch>,
@@ -6707,6 +6713,8 @@ impl Host {
                 list7,
                 deferred: Mutex::default(),
                 held_lately: Default::default(),
+                kept_lately: [const { std::sync::atomic::AtomicUsize::new(0) }; 64],
+                used_read_lately: [const { std::sync::atomic::AtomicU64::new(0) }; 64],
                 scratch: Mutex::default(),
                 named: Mutex::default(),
                 entries: Mutex::default(),
@@ -9906,7 +9914,13 @@ impl Host {
         // work while they may run; the lists behind the other queue's
         // flights they need. (Every signal of a host queue is made under the
         // submission lock: the next on `queue` is this submission's first.)
-        let touch = late.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
+        // When no compute-queue submission has ever been made, cross-queue
+        // hazard tracking is unused; skipping `Touch::of` avoids locking and
+        // merging per-list maps across all runs on every submission.
+        let need_touch = late
+            && (queue == crate::queues::COMPUTE
+                || self.signalled[crate::queues::COMPUTE].load(Ordering::Acquire) > 0);
+        let touch = need_touch.then(|| Box::new(Touch::of(runs, card.as_ref(), &noted, submitted[queue])));
         if let Some(t) = &touch {
             if queue == crate::queues::GRAPHICS {
                 self.graphics_lists(t, floor);
@@ -9914,6 +9928,7 @@ impl Host {
                 self.compute_lists(t, after[crate::queues::GRAPHICS], floor, setup);
             }
         }
+        crate::heapfeed::flush_direct();
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
             let signalled = crate::submitzones::host(|| {
@@ -9941,20 +9956,16 @@ impl Host {
             };
             let back = declared_writes(runs, |_| true);
             let closed = closed_ranges(runs);
-            let backs: Vec<(usize, usize)> = runs
-                .iter()
-                .flat_map(|l| {
-                    l.deferred()
-                        .backs
-                        .iter()
-                        .filter(|&&(_, _, [row, rows, _])| row > 0 && rows > 0)
-                        .map(|&(_, at, [row, rows, pitch])| {
-                            let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
-                            (at, at.saturating_add(span))
-                        })
-                        .collect::<Vec<_>>()
-                })
-                .collect();
+            let mut backs: Vec<(usize, usize)> = Vec::new();
+            for l in runs {
+                let d = l.deferred();
+                for &(_, at, [row, rows, pitch]) in &d.backs {
+                    if row > 0 && rows > 0 {
+                        let span = rows.saturating_sub(1).saturating_mul(pitch).saturating_add(row);
+                        backs.push((at, at.saturating_add(span)));
+                    }
+                }
+            }
             // Each write counts from the signal behind its list's group.
             let writes = runs
                 .iter()
@@ -10618,6 +10629,12 @@ impl HostList {
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
+            for kept in &self.kept_lately {
+                kept.store(0, Ordering::Relaxed);
+            }
+            for used in &self.used_read_lately {
+                used.store(0, Ordering::Relaxed);
+            }
         }
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
@@ -10630,7 +10647,12 @@ impl HostList {
         self.dirty.store(false, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pass_state.store(false, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(not(feature = "diagnostics"))]
+        if dred_on() {
+            self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.card_reads.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.repeat.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
@@ -10681,9 +10703,17 @@ impl HostList {
         // which its host copy's flags do not allow, writes its twin.)
         let write = wanted & WRITE_STATES != 0;
         let class = use_class(wanted);
+        let key = std::sync::Arc::as_ptr(copy) as usize;
+        let slot = (key >> 6) & 63;
+        let pure_read = !write && copy.rest().is_none() && !crate::copyback::writes(legal);
+        let tag = ((key as u64) & !0xF) | (u64::from(class) & 0xF);
+        #[cfg(not(feature = "diagnostics"))]
+        if pure_read && self.used_read_lately[slot].load(Ordering::Relaxed) == tag {
+            return false;
+        }
         let (before, _new) = {
             let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
-            let n = named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy));
+            let n = named.entry(key).or_insert_with(|| Named::of(copy));
             let before = std::mem::replace(&mut n.last, class);
             if before != class {
                 n.seen = 0;
@@ -10693,6 +10723,11 @@ impl HostList {
             n.write |= write;
             (before, new)
         };
+        if pure_read {
+            self.used_read_lately[slot].store(tag, Ordering::Relaxed);
+        } else {
+            self.used_read_lately[slot].store(0, Ordering::Relaxed);
+        }
         // Diagnostics: what the title's barriers say of the texture where
         // the use stands. (Unordered access asked of a depth texture is
         // its twin's: the title has the texture in that layout all the
@@ -11102,8 +11137,12 @@ impl HostList {
         self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
+    /// Notes a pipeline the list binds (only tracked in diagnostics builds or with DRED on).
     pub(crate) fn used_pipeline(&self, name: &str) {
+        #[cfg(not(feature = "diagnostics"))]
+        if !dred_on() {
+            return;
+        }
         let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         if !pipelines.contains(name) {
             pipelines.insert(name.to_owned());
@@ -11786,14 +11825,20 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
+        let raw = object.as_raw() as usize;
+        let slot = &self.kept_lately[(raw >> 6) & 63];
+        if slot.load(Ordering::Relaxed) == raw {
+            return;
+        }
         let mut deferred = self.deferred();
         // Once per list: a pipeline and its root signature are named at
         // every change of pipeline, and one hold keeps them.
-        if deferred.kept_ids.insert(object.as_raw() as usize)
+        if deferred.kept_ids.insert(raw)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
             deferred.kept.push(object);
         }
+        slot.store(raw, Ordering::Relaxed);
     }
 
     #[cfg(test)]
@@ -13398,11 +13443,12 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
             );
+            let making = crate::pipeline::making();
+            crate::pipeline::note_frame_report(frames, draws, making);
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} ms preparing: copies {copy_ms:.1} ms {copy_mb:.1} MB; {gpu:.1} ms \
                  on the GPU; {back_ms:.1} ms copying back {back_mb:.1} MB), {draws:.0} draws/frame; dropped per frame: \
                  {dropped:.0} without a host pipeline ({making} being made), {indirect:.0} indirect executions; {busy}",
-                making = crate::pipeline::making(),
                 busy = busy_text(busy),
             );
             if let Some(groups) = host().and_then(|h| h.video_memory_groups()) {
@@ -14922,6 +14968,69 @@ impl Host {
         let buffer = self.uav_buffer_from(&heap, lead, size)?;
         note_buffer("unordered access, over a heap of its own", &buffer, size);
         Some((buffer, heap))
+    }
+
+    /// Like [`Host::uav_buffer_in_heap`], backed by `D3D12_HEAP_TYPE_GPU_UPLOAD`
+    /// (ReBAR / CPU-visible VRAM) when the device advertises `GPUUploadHeapSupported`,
+    /// returning the permanently mapped CPU write pointer alongside the buffer and heap.
+    /// Allows `heapfeed` to write announced ranges directly into VRAM without staging
+    /// or `copy_queue` `CopyBufferRegion` traffic, while still supporting aliased
+    /// placed buffers on the same heap (`Shadow::lines`).
+    pub(crate) fn uav_gpu_upload_in_heap(
+        &self,
+        pool: Pool,
+        size: u64,
+        lead: u64,
+    ) -> Option<(ID3D12Resource, ID3D12Heap, *mut u8)> {
+        let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: plain feature query into a struct of its exact size.
+        let asked = unsafe {
+            self.device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS16,
+                (&raw mut options).cast(),
+                size_of_val(&options) as u32,
+            )
+        };
+        if asked.is_err() || !options.GPUUploadHeapSupported.as_bool() {
+            return None;
+        }
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: lead.saturating_add(size).max(1),
+            Properties: D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_GPU_UPLOAD,
+                ..Default::default()
+            },
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        };
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain heap creation on live device.
+        let made = unsafe { self.device.CreateHeap(&desc, &mut heap) };
+        let heap = match made.ok().and(heap) {
+            Some(heap) => heap,
+            None => {
+                tracing::warn!(size, "host buffers: GPU_UPLOAD heap unavailable for fed heap; falling back to DEFAULT");
+                return None;
+            }
+        };
+        let Some(buffer) = self.uav_buffer_from(&heap, lead, size) else {
+            return None;
+        };
+        let mut data = std::ptr::null_mut();
+        // SAFETY: `buffer` is a live buffer placed in a CPU-visible GPU_UPLOAD heap, mapped whole.
+        if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
+            tracing::warn!(error = %e, size, "host buffers: could not map GPU_UPLOAD fed heap; falling back to DEFAULT");
+            return None;
+        }
+        if data.is_null() {
+            return None;
+        }
+        crate::made::at("card buffer (GPU_UPLOAD)", size);
+        MADE[4].fetch_add(1, Ordering::Relaxed);
+        MADE[5].fetch_add(size, Ordering::Relaxed);
+        crate::hostmem::heap(pool, &heap);
+        note_buffer("unordered access, GPU_UPLOAD heap", &buffer, size);
+        Some((buffer, heap, data.cast()))
     }
 
     /// A buffer as [`Host::uav_buffer`]'s of `size` bytes placed at byte
