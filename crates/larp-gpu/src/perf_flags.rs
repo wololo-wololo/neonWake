@@ -67,6 +67,16 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+#[inline]
+pub(crate) fn opt_direct_heap() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_DIRECT_HEAP",
+        "direct GPU_UPLOAD writes for fed graphics heap",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;

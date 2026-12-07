@@ -735,20 +735,55 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
-/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
-/// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
-fn pipeline_wait_budget() -> Option<Duration> {
+/// Set once the 3D scene has rendered a settled window of frames with no
+/// pipelines still being made (`note_frame_report`), so `LARP_PIPELINE_WAIT_MS`
+/// never drops one-time startup/LUT/shadow/sky initialization draws.
+static SCENE_READY: AtomicBool = AtomicBool::new(false);
+
+fn configured_wait_budget() -> Option<Duration> {
     static BUDGET: OnceLock<Option<Duration>> = OnceLock::new();
     *BUDGET.get_or_init(|| {
         let budget = parse_wait_budget(std::env::var("LARP_PIPELINE_WAIT_MS").ok().as_deref());
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+                "pipelines: opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS) armed; waiting for 3D scene warm-up"
             );
         }
         budget
     })
+}
+
+fn should_enable_wait_budget(frames: f64, draws: f64, making: u64) -> bool {
+    frames >= 30.0 && draws >= 500.0 && making == 0
+}
+
+/// Called from the host's periodic frame report. Enables `LARP_PIPELINE_WAIT_MS`
+/// once the 3D scene has settled so initial world-entry pipelines (sky/LUTs,
+/// shadow/light caches) are always waited for before async streaming begins.
+pub(crate) fn note_frame_report(frames: f64, draws: f64, making: u64) {
+    if SCENE_READY.load(Ordering::Relaxed) {
+        return;
+    }
+    let Some(budget) = configured_wait_budget() else {
+        return;
+    };
+    if should_enable_wait_budget(frames, draws, making) && !SCENE_READY.swap(true, Ordering::Release) {
+        tracing::info!(
+            budget_ms = budget.as_millis() as u64,
+            frames = frames as u64,
+            draws_per_frame = draws as u64,
+            "pipelines: 3D scene warmed up, enabling per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+        );
+    }
+}
+
+/// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
+/// non-lasting graphics pipelines once the 3D scene has finished initial warm-up.
+/// Unset, 0, or still in startup keeps the default wait path.
+fn pipeline_wait_budget() -> Option<Duration> {
+    let budget = configured_wait_budget()?;
+    SCENE_READY.load(Ordering::Acquire).then_some(budget)
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -2642,6 +2677,15 @@ mod tests {
         assert!(!parse_quad_prewarm(Some("11")));
         assert!(parse_quad_prewarm(Some("1")));
         assert!(parse_quad_prewarm(Some(" 1 ")));
+    }
+
+    #[test]
+    fn scene_warmup_gate_requires_settled_3d_frames() {
+        assert!(!should_enable_wait_budget(10.0, 2000.0, 0));
+        assert!(!should_enable_wait_budget(150.0, 120.0, 0));
+        assert!(!should_enable_wait_budget(150.0, 4000.0, 12));
+        assert!(should_enable_wait_budget(30.0, 500.0, 0));
+        assert!(should_enable_wait_budget(171.0, 6817.0, 0));
     }
 
     #[test]

@@ -51,8 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -204,6 +204,10 @@ struct Heap {
     end: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     shadow: Arc<Shadow>,
+    /// Permanently mapped CPU write pointer into `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM
+    /// when direct heap writes are active (stored as `usize` for `Send` in static `FEED`;
+    /// kept alive by `shadow` for the lifetime of the process).
+    mapped: Option<usize>,
 }
 
 /// What the feed holds, under one lock: an announcement takes its bytes and
@@ -247,6 +251,24 @@ static FEED: Mutex<Feed> = Mutex::new(Feed {
     #[cfg(feature = "diagnostics")]
     follow: Follow::new(),
 });
+
+/// Permanently mapped `GPU_UPLOAD` base pointer for lock-free direct writes
+/// (0 when using the `DEFAULT` heap + `copy_queue` path).
+static MAPPED_BASE: AtomicUsize = AtomicUsize::new(0);
+
+/// Mirror of `Feed::cards_own` under a reader-writer lock so the 8 recording
+/// threads can write directly into `GPU_UPLOAD` VRAM in parallel without
+/// serializing on `FEED`.
+static CARDS_OWN: RwLock<Vec<(usize, usize)>> = RwLock::new(Vec::new());
+
+/// Flush CPU write-combining buffers after direct `GPU_UPLOAD` writes before
+/// submitting command lists that read the fed graphics heap.
+#[inline]
+pub(crate) fn flush_direct() {
+    if MAPPED_BASE.load(Ordering::Relaxed) != 0 {
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+}
 
 /// The transient pool's title range `[from, to)` ([`transient_pool`]).
 static TRANSIENT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -404,6 +426,22 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+
+    /// Directly copy title memory `[from, to)` into the CPU-mapped `GPU_UPLOAD`
+    /// card buffer at `mapped + (from - start)`, bypassing staging and `copy_queue`.
+    fn write_direct(&mut self, mapped: usize, start: usize, from: usize, to: usize) {
+        let dst = (mapped + (from - start)) as *mut u8;
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[from - start..to - start];
+            take(from, beside.as_mut_ptr(), to - from);
+            // SAFETY: `dst` points into the permanently mapped `GPU_UPLOAD` fed heap
+            // buffer of `end - start` bytes, disjoint from `model`.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+            return;
+        }
+        take(from, dst, to - from);
+    }
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -421,9 +459,10 @@ fn no_upload_memory() {
 /// what was made is dropped with the lock let go. False if no upload memory
 /// could be had for it (the heap is then not fed), or if another fill came
 /// first.
-pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
+pub(crate) fn fill(shadow: &Arc<Shadow>, mapped: Option<*mut u8>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let mapped_addr = mapped.map(|p| p as usize);
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -436,7 +475,10 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if let Some(base) = mapped_addr {
+            feed.write_direct(base, start, start, end);
+            std::sync::atomic::fence(Ordering::SeqCst);
+        } else if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -461,17 +503,27 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, shadow: shadow.clone(), mapped: mapped_addr });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
+        if let Some(base) = mapped_addr {
+            MAPPED_BASE.store(base, Ordering::Release);
+        }
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if mapped_addr.is_some() {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in CPU-mapped card memory (GPU_UPLOAD), \
+                 written directly on announcements (no copy queue)"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }
@@ -641,6 +693,48 @@ pub fn written(address: usize, len: usize, event: Event) {
     if stop != 0 && (address >= stop || end <= start) {
         return;
     }
+    // Lock-free parallel direct-write fast path when backed by `GPU_UPLOAD` VRAM.
+    let mapped = MAPPED_BASE.load(Ordering::Acquire);
+    #[cfg(feature = "diagnostics")]
+    let direct_fast = mapped != 0 && !check_on();
+    #[cfg(not(feature = "diagnostics"))]
+    let direct_fast = mapped != 0;
+    if direct_fast && stop != 0 {
+        let from = address.max(start);
+        let to = end.min(stop);
+        if from < to {
+            let skip = CARDS_OWN.read().unwrap_or_else(|e| e.into_inner());
+            let mut at_p = from;
+            let mut kept = 0usize;
+            for &(a, b) in skip.iter() {
+                if b <= from {
+                    continue;
+                }
+                if a >= to {
+                    break;
+                }
+                if a > at_p {
+                    take(at_p, (mapped + (at_p - start)) as *mut u8, a - at_p);
+                    kept += a - at_p;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (a - at_p) as u64);
+                }
+                at_p = at_p.max(b);
+            }
+            if at_p < to {
+                take(at_p, (mapped + (at_p - start)) as *mut u8, to - at_p);
+                kept += to - at_p;
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, (to - at_p) as u64);
+            }
+            let passed = to - from;
+            if kept < passed {
+                count(REFUSED, 1);
+                count(REFUSED + 1, (passed - kept) as u64);
+            }
+        }
+        return;
+    }
     // Where the bytes not yet queued begin, and upload memory made for the
     // range there.
     let mut at = address;
@@ -657,27 +751,41 @@ pub fn written(address: usize, len: usize, event: Event) {
             count(DROPPED + 1, len as u64);
             return;
         };
-        let (start, from, to) = (heap.start, at.max(heap.start), end.min(heap.end));
+        let (start, from, to, mapped) = (heap.start, at.max(heap.start), end.min(heap.end), heap.mapped);
         // The range that wants upload memory, and where it begins.
         let mut wanted: Option<(Want, usize)> = None;
         if from < to {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
-            for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
-                    Ok(()) => {
-                        kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
-                        // With the check: the differing runs this covers are stated.
-                        #[cfg(feature = "diagnostics")]
-                        if let Feed { follow, model: Some(model), .. } = &mut *feed {
-                            follow.stated(a, b, event, model, start);
-                        }
+            if let Some(base) = mapped {
+                for (a, b) in pieces {
+                    feed.write_direct(base, start, a, b);
+                    kept += b - a;
+                    count(2 * event as usize, 1);
+                    count(2 * event as usize + 1, (b - a) as u64);
+                    #[cfg(feature = "diagnostics")]
+                    if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                        follow.stated(a, b, event, model, start);
                     }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
+                }
+                std::sync::atomic::fence(Ordering::SeqCst);
+            } else {
+                for (a, b) in pieces {
+                    match feed.queue(start, a, b, &mut made) {
+                        Ok(()) => {
+                            kept += b - a;
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                            // With the check: the differing runs this covers are stated.
+                            #[cfg(feature = "diagnostics")]
+                            if let Feed { follow, model: Some(model), .. } = &mut *feed {
+                                follow.stated(a, b, event, model, start);
+                            }
+                        }
+                        Err(want) => {
+                            wanted = Some((want, a));
+                            break;
+                        }
                     }
                 }
             }
@@ -732,6 +840,9 @@ pub fn cards_own(ranges: &[(usize, usize)]) {
             Some(last) if a <= last.1 => last.1 = last.1.max(b),
             _ => joined.push((a, b)),
         }
+    }
+    if let Ok(mut w) = CARDS_OWN.write() {
+        *w = joined.clone();
     }
     feed().cards_own = joined;
 }
