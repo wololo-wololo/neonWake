@@ -3516,7 +3516,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     acceleration_structure_gpu: gpu,
                     blas_revision,
                     count: plan.count,
-                    instances: inst_entry.1.clone(),
+                    instances: inst_entry.0.clone(),
                     instances_gpu: instance_descs,
                 };
                 PreviewMode::Ptlas {
@@ -3815,14 +3815,13 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 }
 
                 if !inc_dispatches.is_empty() || !full_dispatches.is_empty() {
-                    let barriers = [
-                        uav_barrier(),
-                        transition(
-                            &writes_buf,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                        ),
-                    ];
+                    // Both `w_gpu` and `op_gpu` reside in `writes_buf`; the UAV -> SRV
+                    // transition already flushes all UAV writes to `writes_buf`.
+                    let barriers = [transition(
+                        &writes_buf,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    )];
                     // SAFETY: open command list; `writes_buf` is in UNORDERED_ACCESS.
                     unsafe { l.list.ResourceBarrier(&barriers) };
                     l.keep(&writes_buf);
@@ -3843,8 +3842,10 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             && let Ok(dev) = ready.device.cast::<ID3D12Device>()
         {
             // Ensure `write_copies` writes to the positions pool are visible to PoolUint8 CLAS builds.
-            // SAFETY: open command list.
-            unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+            if !writes.is_empty() {
+                // SAFETY: open command list; `ready.copies._pool` is live.
+                unsafe { l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies._pool)]) };
+            }
             let mut groups: BTreeMap<(u32, crate::rt_preview::ClusterSource), Vec<usize>> = BTreeMap::new();
             for (idx, mode) in preview_modes.iter().enumerate() {
                 if let PreviewMode::Clustered { plan, .. } = mode {
@@ -4208,15 +4209,18 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; the buffer was written by this list's builds.
+        // SAFETY: an open list; the buffer was written by this list's builds
+        // (and `record_jobs` just issued the post-build UAV barrier).
         unsafe {
-            l.list.ResourceBarrier(&[
-                transition(&post.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
-                uav_barrier(),
-            ]);
+            l.list.ResourceBarrier(&[transition(
+                &post.resource,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COPY_SOURCE,
+            )]);
         }
         l.keep(&post.resource);
     }
+    let mut copied_targets: Vec<ID3D12Resource> = Vec::new();
     for (_, k, slot) in descs {
         let job = &jobs[*k];
         if job.posts.is_empty() {
@@ -4256,11 +4260,17 @@ fn give_sizes(
             // SAFETY: an open list; both buffers live while the list holds them (the copy is
             // kept by its refresh).
             unsafe { l.list.CopyBufferRegion(&copy.buffer, copy.offset(dest), &post.resource, 8 * u64::from(*slot), 8) };
+            if !copied_targets.iter().any(|b| b.as_raw() == copy.buffer.as_raw()) {
+                copied_targets.push(copy.buffer.clone());
+            }
             C[C_POST_GIVEN].fetch_add(1, Ordering::Relaxed);
         }
     }
-    // SAFETY: an open list.
-    unsafe { l.list.ResourceBarrier(&[uav_barrier()]) };
+    if !copied_targets.is_empty() {
+        let barriers: Vec<D3D12_RESOURCE_BARRIER> = copied_targets.iter().map(uav_barrier_for).collect();
+        // SAFETY: an open list; every resource in `copied_targets` is live for this call.
+        unsafe { l.list.ResourceBarrier(&barriers) };
+    }
 }
 
 /// Thread groups a pass of ours dispatches at most in x; its threads step by the threads

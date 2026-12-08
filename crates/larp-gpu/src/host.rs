@@ -9238,12 +9238,17 @@ impl Host {
                     // every compare of the list, the pieces they flagged go
                     // to slots in the PC's memory.
                     if flown && let Some(inflight) = &work.inflight {
+                        // Targeted UAV barrier on `work.differs.0` written by the compare
+                        // dispatches above (`r.shadow.buffer` was already synchronized at
+                        // the start of this command list).
                         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                             Anonymous: D3D12_RESOURCE_BARRIER_0 {
                                 UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                    pResource: std::mem::ManuallyDrop::new(None),
+                                    // SAFETY: borrowed pointer; `work.differs.0` outlives this call
+                                    // and `ManuallyDrop` does not release it.
+                                    pResource: std::mem::transmute_copy(&work.differs.0),
                                 }),
                             },
                         }]);
