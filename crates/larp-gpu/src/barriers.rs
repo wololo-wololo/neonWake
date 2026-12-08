@@ -761,7 +761,7 @@ impl Read {
         if copy.rest().is_some() {
             return;
         }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
+        let depth_unordered = crate::resource::needs_depth_twin(resource);
         let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
             Some(at) => at,

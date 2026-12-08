@@ -349,6 +349,16 @@ pub(crate) fn depth_and_unordered(this: This) -> bool {
     !this.is_null() && resource(this).desc.flags & 6 == 6
 }
 
+fn native_depth_uav(desc: &ResourceDesc) -> bool {
+    crate::depthuav::supports(desc.dimension, desc.format, desc.sample_count, desc.flags)
+}
+
+/// Whether `this` requires a colour twin texture for unordered access
+/// (depth+UAV requested, and the host does not support native depth UAVs for it).
+pub(crate) fn needs_depth_twin(this: This) -> bool {
+    depth_and_unordered(this) && !native_depth_uav(&resource(this).desc)
+}
+
 /// The colour twin of a depth texture the title also writes as unordered
 /// access. The console allows both on one texture; the host gives a depth
 /// texture no unordered access, so shaders write a colour texture of the
@@ -465,6 +475,9 @@ fn twin_texture(
     // R32 and R16 typeless: the families of the depth formats of one plane.
     const ONE_PLANE: [u32; 2] = [39, 53];
     if desc.dimension == BUFFER || desc.flags & DEPTH_AND_UNORDERED != DEPTH_AND_UNORDERED {
+        return None;
+    }
+    if native_depth_uav(desc) {
         return None;
     }
     // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
@@ -1690,7 +1703,10 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         // In the layout the title created it with, as the host has that
         // layout (`crate::barriers`): the title's barriers of it start
         // there.
-        let layout = crate::barriers::made_in(r.host.layout, r.desc.flags & 6 == 6);
+        let layout = crate::barriers::made_in(
+            r.host.layout,
+            r.desc.flags & 6 == 6 && !native_depth_uav(&r.desc),
+        );
         // A title's object at an address may be a member of the alias
         // pool, placed in its heap (`crate::poolheap`).
         let at = match r.backing {
@@ -2295,7 +2311,7 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
     // twin instead ([`Twin`]).
     const DEPTH: u32 = 2;
     const UNORDERED: u32 = 4;
-    if d.flags & DEPTH != 0 {
+    if d.flags & DEPTH != 0 && !native_depth_uav(desc) {
         d.flags &= !UNORDERED;
     }
     d.format = pc_format(d.format);
@@ -2304,7 +2320,7 @@ fn host_desc(desc: &ResourceDesc) -> ResourceDesc {
         d.format = target_format(d.format);
     }
     const DENY_SHADER_RESOURCE: u32 = 8;
-    if d.flags & DENY_SHADER_RESOURCE == 0
+    if (d.flags & DENY_SHADER_RESOURCE == 0 || d.flags & UNORDERED != 0)
         && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
     {
         d.format = typeless;
@@ -2418,15 +2434,20 @@ fn host_texture(
         let formats: Vec<windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT> =
             casts.iter().map(|&f| windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(f as i32)).collect();
         let mut texture: Option<ID3D12Resource> = None;
-        if let Some((pool_heap, offset)) = &in_pool {
+        if let Some((pool_heap, offset, tight)) = &in_pool {
             let _zone = larp_tracy::zone!("host texture: CreatePlacedResource2");
+            let mut placed_desc = desc1;
+            if *tight {
+                placed_desc.Alignment = 0;
+                placed_desc.Flags |= crate::tight::USE_TIGHT_ALIGNMENT;
+            }
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
                 device.CreatePlacedResource2(
                     pool_heap,
                     *offset,
-                    &desc1,
+                    &placed_desc,
                     D3D12_BARRIER_LAYOUT(state as i32),
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
                     (!formats.is_empty()).then_some(formats.as_slice()),
@@ -2904,7 +2925,7 @@ pub(crate) extern "system" fn create_at_address(
         // SAFETY: on success the title's out pointer holds the resource.
         let object = unsafe { out.read() } as usize;
         if desc.dimension == BUFFER {
-            let size = desc.width.next_multiple_of(1 << 16);
+            let size = crate::tight::owned_buffer_width(desc.width);
             crate::poolheap::member(
                 object,
                 address as usize,

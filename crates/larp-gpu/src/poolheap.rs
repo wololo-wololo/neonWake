@@ -89,6 +89,7 @@ struct Place {
     heap: usize,
     offset: u64,
     desc: D3D12_RESOURCE_DESC,
+    tight: bool,
 }
 
 /// A reservation's layout.
@@ -159,9 +160,9 @@ pub(crate) fn gone(object: usize, address: usize) {
 }
 
 /// Where the host copy of the texture at `address`, of host description
-/// `desc`, is placed: the heap and the offset. `None`: it is made with
-/// memory of its own.
-pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+/// `desc`, is placed: the heap, the offset, and whether tight alignment is
+/// used. `None`: it is made with memory of its own.
+pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, bool)> {
     let found = place(address, desc);
     if found.is_some() {
         COUNT[PLACED_TEXTURES].fetch_add(1, Relaxed);
@@ -170,8 +171,8 @@ pub(crate) fn texture(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3
 }
 
 /// As [`texture`], for the host copy of the buffer at `address` of `size`
-/// bytes (on 64 KiB).
-pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64)> {
+/// bytes.
+pub(crate) fn buffer(address: usize, size: u64) -> Option<(ID3D12Heap, u64, bool)> {
     let found = place(address, &buffer_desc(size));
     if found.is_some() {
         COUNT[PLACED_BUFFERS].fetch_add(1, Relaxed);
@@ -225,7 +226,7 @@ fn same(a: &D3D12_RESOURCE_DESC, b: &D3D12_RESOURCE_DESC) -> bool {
         == (b.Dimension, b.Width, b.Height, b.DepthOrArraySize, b.MipLevels, b.Format, b.SampleDesc.Count, b.SampleDesc.Quality, b.Flags)
 }
 
-fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)> {
+fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64, bool)> {
     let range = crate::regions::pool_range_of(address)?;
     if !crate::cardmem::share_pool() {
         return None;
@@ -265,7 +266,7 @@ fn place(address: usize, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, u64)
         COUNT[UNLIKE].fetch_add(1, Relaxed);
         return None;
     }
-    Some((layout.heaps[place.heap].clone(), place.offset))
+    Some((layout.heaps[place.heap].clone(), place.offset, place.tight))
 }
 
 enum Why {
@@ -337,6 +338,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         size: u64,
         alignment: u64,
         heap: usize,
+        tight: bool,
     }
     let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
     // SAFETY: a plain query into a structure of the size given.
@@ -361,24 +363,51 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
         if !any {
             continue;
         }
-        let (size, alignment) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
-            (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64)
-        } else {
-            // SAFETY: a plain query on a live device.
-            let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
-            if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
-                by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
-                continue;
+        let (size, alignment, tight) = if m.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
+            if let Some((s, a)) = crate::tight::buffer_alloc_info(&host.device, m.desc.Width) {
+                (s, a, true)
+            } else {
+                (m.desc.Width.next_multiple_of(PAGE as u64), PAGE as u64, false)
             }
-            // What it takes made castable, where the host says: no less
-            // than that.
-            let castable = castable_info(host, &m.desc, &m.casts);
-            (
-                info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
-                info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
-            )
+        } else {
+            let tight_info = if crate::tight::enabled() && crate::tight::texture_eligible(&m.desc) {
+                let mut tight_desc = m.desc;
+                tight_desc.Alignment = 0;
+                tight_desc.Flags |= crate::tight::USE_TIGHT_ALIGNMENT;
+                // SAFETY: a plain query on a live device with tight alignment flag.
+                let info = unsafe { host.device.GetResourceAllocationInfo(0, &[tight_desc]) };
+                if info.SizeInBytes != u64::MAX && info.Alignment > 0 && info.Alignment.is_power_of_two() {
+                    let castable = castable_info(host, &tight_desc, &m.casts);
+                    Some((
+                        info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
+                        info.Alignment.max(castable.map_or(0, |c| c.1)),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some((s, a)) = tight_info {
+                (s, a, true)
+            } else {
+                // SAFETY: a plain query on a live device.
+                let info = unsafe { host.device.GetResourceAllocationInfo(0, &[m.desc]) };
+                if info.SizeInBytes == u64::MAX || info.Alignment == 0 {
+                    by_page.values_mut().for_each(|v| v.retain(|&i| i != ones.len()));
+                    continue;
+                }
+                // What it takes made castable, where the host says: no less
+                // than that.
+                let castable = castable_info(host, &m.desc, &m.casts);
+                (
+                    info.SizeInBytes.max(castable.map_or(0, |c| c.0)),
+                    info.Alignment.max(castable.map_or(0, |c| c.1)).max(PAGE as u64),
+                    false,
+                )
+            }
         };
-        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) } });
+        ones.push(One { address, desc: m.desc, size, alignment, heap: if one_heap { 0 } else { kind(&m.desc) }, tight });
     }
     let mut shares: Vec<Vec<bool>> = vec![vec![false; ones.len()]; ones.len()];
     for there in by_page.values() {
@@ -400,12 +429,12 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let mut held = 0u64;
     for (n, there) in placed.iter().enumerate() {
         let top = there.iter().map(|p| p.1).max().unwrap_or(0).max(PAGE as u64).next_multiple_of(PAGE as u64);
-        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64);
+        let alignment = there.iter().map(|p| ones[p.2].alignment).max().unwrap_or(PAGE as u64).max(PAGE as u64);
         let desc = D3D12_HEAP_DESC {
             SizeInBytes: top.next_multiple_of(alignment),
             Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
             Alignment: alignment,
-            Flags: flags[n],
+            Flags: flags[n] | crate::notzeroed::flag(),
         };
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
@@ -442,7 +471,7 @@ fn lay_out(members: &BTreeMap<usize, Member>, range: (usize, usize), placement: 
     let places = ones
         .iter()
         .enumerate()
-        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc }))
+        .map(|(i, o)| (o.address, Place { heap: o.heap, offset: offsets[i], desc: o.desc, tight: o.tight }))
         .collect();
     Ok(Layout { range, placement, heaps, places })
 }

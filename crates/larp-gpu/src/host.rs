@@ -3114,6 +3114,8 @@ fn create() -> windows::core::Result<Host> {
         }
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
+        crate::tight::init(&device);
+        crate::depthuav::init(&device);
         crate::tdr::log();
         #[cfg(feature = "aftermath")]
         crate::aftermath::initialize(&device);
@@ -14221,7 +14223,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    D3D12_HEAP_FLAG_NONE,
+                    crate::notzeroed::flag(),
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -17726,8 +17728,14 @@ impl Host {
         &self,
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
+        tight: bool,
     ) -> Option<ID3D12Resource> {
         let device = self.device.cast::<ID3D12Device10>().ok()?;
+        let flags = if placement.is_some() && tight {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS | crate::tight::USE_TIGHT_ALIGNMENT
+        } else {
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+        };
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             Width: size.max(1),
@@ -17736,7 +17744,7 @@ impl Host {
             MipLevels: 1,
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            Flags: flags,
             ..Default::default()
         };
         let mut buffer: Option<ID3D12Resource> = None;

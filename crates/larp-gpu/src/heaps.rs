@@ -180,7 +180,7 @@ fn take(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
             },
         },
         Alignment: 0,
-        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+        Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | crate::notzeroed::flag(),
     };
     let mut heap: Option<ID3D12Heap> = None;
     // SAFETY: plain creation.

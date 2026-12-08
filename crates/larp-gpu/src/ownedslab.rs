@@ -82,12 +82,21 @@ impl Drop for Placed {
 }
 
 /// Where in a heap whose next free offset is `next` a buffer of `size`
-/// bytes goes (the offset, and the next free one after it); `None` if it
-/// does not fit.
-fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
-    let at = next.checked_next_multiple_of(ALIGN)?;
-    let end = at.checked_add(size.checked_next_multiple_of(ALIGN)?)?;
+/// bytes and `align` alignment goes (the offset, and the next free one after
+/// it); `None` if it does not fit.
+fn fit_aligned(next: u64, size: u64, align: u64) -> Option<(u64, u64)> {
+    if align == 0 {
+        return None;
+    }
+    let at = next.checked_next_multiple_of(align)?;
+    let end = at.checked_add(size.checked_next_multiple_of(align)?)?;
     (end <= HEAP).then_some((at, end))
+}
+
+/// Legacy 64 KiB placement helper (kept for tests).
+#[cfg(test)]
+fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
+    fit_aligned(next, size, ALIGN)
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
@@ -116,16 +125,29 @@ struct Slabs<H> {
 
 impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
-    /// `size` bytes, made by `make` if the last does not hold it; `None`
-    /// for a copy to commit on its own.
+    /// `size` bytes (legacy 64 KiB alignment), made by `make` if the last does
+    /// not hold it; `None` for a copy to commit on its own.
+    #[cfg(test)]
     fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Option<(H, u64, Placed)> {
-        if size == 0 || size > LARGEST {
+        self.place_aligned(size, ALIGN, make)
+    }
+
+    /// A heap and an offset in it, never placed before, for a buffer of
+    /// `size` bytes aligned to `align`, made by `make` if the last does not
+    /// hold it; `None` for a copy to commit on its own.
+    fn place_aligned(
+        &mut self,
+        size: u64,
+        align: u64,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Option<(H, u64, Placed)> {
+        if size == 0 || size > LARGEST || align == 0 {
             return None;
         }
-        let bytes = size.next_multiple_of(ALIGN);
+        let bytes = size.checked_next_multiple_of(align)?;
         let counts = self.counts;
         if let Some(n) = self.now.as_mut()
-            && let Some((at, end)) = fit(n.next, bytes)
+            && let Some((at, end)) = fit_aligned(n.next, bytes, align)
         {
             n.next = end;
             counts.live.fetch_add(bytes, Relaxed);
@@ -143,7 +165,7 @@ impl<H: Clone> Slabs<H> {
         let heap = make()?;
         counts.kept.fetch_add(HEAP, Relaxed);
         let book = Arc::new(Book { counts });
-        let (at, end) = fit(0, bytes)?;
+        let (at, end) = fit_aligned(0, bytes, align)?;
         counts.live.fetch_add(bytes, Relaxed);
         let placed = Placed {
             book: book.clone(),
@@ -164,13 +186,17 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 });
 
 /// A heap and an offset in it, never placed before, for a buffer of
-/// `size` bytes, and the place to keep with the copy; `None` for a copy to
-/// commit on its own.
-pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
-    SLABS
+/// `size` bytes, the place to keep with the copy, and whether tight alignment
+/// (`USE_TIGHT_ALIGNMENT`) was used; `None` for a copy to commit on its own.
+pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed, bool)> {
+    let (alloc_size, align, tight) = crate::host::host()
+        .and_then(|h| crate::tight::buffer_alloc_info(&h.device, size))
+        .map_or((size, ALIGN, false), |(s, a)| (s, a, true));
+    let (heap, offset, placed) = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make)
+        .place_aligned(alloc_size, align, make)?;
+    Some((heap, offset, placed, tight))
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -217,6 +243,21 @@ mod tests {
         assert_eq!(fit(0, 1), Some((0, ALIGN)));
         assert_eq!(fit(ALIGN, 3 * ALIGN), Some((ALIGN, 4 * ALIGN)));
         assert_eq!(fit(ALIGN + 1, ALIGN), Some((2 * ALIGN, 3 * ALIGN)));
+    }
+
+    #[test]
+    fn tight_alignment_packs_small_buffers_sub_64_kib() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> {
+            counts: c,
+            now: None,
+        };
+        let a = slabs.place_aligned(256, 256, || Some(1)).unwrap();
+        let b = slabs.place_aligned(512, 256, || unreachable!()).unwrap();
+        assert_eq!((a.0, a.1, b.0, b.1), (1, 0, 1, 256));
+        assert_eq!(c.live.load(Relaxed), 768);
+        drop((a, b));
+        assert_eq!(c.live.load(Relaxed), 0);
     }
 
     #[test]
