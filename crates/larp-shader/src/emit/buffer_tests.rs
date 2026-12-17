@@ -1494,4 +1494,53 @@ mod gpu {
             assert_eq!(ops.iter().filter(|o| *o == name).count(), 1, "{ops:?}");
         }
     }
+
+    /// The allocation idiom of a wave64 program: the wave's first lane adds the lanes' number
+    /// to a counter, every lane takes the sum before it plus its place in the wave.
+    fn allocation_idiom() -> Vec<u32> {
+        let mut body = vec![
+            0xD765_0005, 0x0001_00C1, // v_mbcnt_lo_u32_b32 v5, -1, 0
+            0xBE8C_047E, // s_mov_b64 s[12:13], exec
+            0xBE8E_147E, // s_ff1_i32_b64 s14, exec
+            0xBE90_047E, // s_mov_b64 s[16:17], exec
+            0xD766_0006, 0x0002_0AC1, // v_mbcnt_hi_u32_b32 v6, -1, v5
+            0x7E0A_0280, // v_mov_b32 v5, 0
+            0x7D24_0C0E, // v_cmpx_eq_i32 exec, s14, v6
+            s_cbranch_execz(4),
+            0xBE8C_100C, // s_bcnt1_i32_b64 s12, s[12:13]
+            0x7E0A_020C, // v_mov_b32 v5, s12
+        ];
+        body.extend(buffer_atomic(0x32, 5, 0, 8, false, true));
+        body.extend([
+            0xBEFE_0410, // s_mov_b64 exec, s[16:17]
+            0xD765_0006, 0x0001_007E, // v_mbcnt_lo_u32_b32 v6, exec_lo, 0
+            0x7E18_0505, // v_readfirstlane_b32 s12, v5
+            0xD766_0006, 0x0002_0C7F, // v_mbcnt_hi_u32_b32 v6, exec_hi, v6
+            0x4A00_0C0C, // v_add_nc_u32 v0, s12, v6
+        ]);
+        body
+    }
+
+    /// With local waves a host wave's first lane reserves for the wave: its lanes must be
+    /// together when they ballot and when they read that lane. A program of
+    /// `by_hash::OWN_SLOTS` reserves lane by lane: no ballot, and no lane read of the base.
+    #[test]
+    fn lanes_that_reserve_their_own_slots_need_no_wave() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let wave_ops = |own_slots| {
+            let _lowering = enter_lowering(Lowering { own_slots, ..Lowering::default() });
+            let was = lower::TEST_HOST_WAVE32.replace(Some(true));
+            let (_, ops) = super::super::shader::recording(|| {
+                lower::with_local_waves(|| build_cs_with(&allocation_idiom(), false, [64, 1, 1], true, false))
+            });
+            lower::TEST_HOST_WAVE32.set(was);
+            assert_eq!(ops.iter().filter(|o| *o == "atomicBinOp.i32").count(), 1, "{ops:?}");
+            let count = |name: &str| ops.iter().filter(|o| o.starts_with(name)).count();
+            (count("waveActiveBallot"), count("waveReadLaneFirst"))
+        };
+        let (ballots, reads) = wave_ops(false);
+        assert!(ballots > 0 && reads > 0, "the idiom as a wave runs it: {ballots} ballots, {reads} lane reads");
+        assert_eq!(wave_ops(true), (0, reads - 1), "each lane alone: the base is its own");
+    }
 }
