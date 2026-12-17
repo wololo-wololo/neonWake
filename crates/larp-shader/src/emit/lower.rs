@@ -623,6 +623,9 @@ struct Lower<'a> {
     /// With `exchange`: the wave ORs that only steer a loop over each lane's own bits, which
     /// a host wave takes over its own lanes wherever they stand ([`super::own_bits`]).
     own_bits: super::own_bits::OwnBits,
+    /// The slots this lane reserved ([`reserved`]), where each lane reserves its own
+    /// ([`super::by_hash::OWN_SLOTS`]); `None` in every other form.
+    own_bases: Option<HashSet<Value>>,
     /// The console lane (0..63) of this thread, made in the entry block.
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
@@ -1915,6 +1918,28 @@ pub(super) fn wave_local(p: &Program, st: &Structured) -> Result<(), (usize, &'s
     pass(&mut kind, &mut firsts, true)
 }
 
+/// What the reservations of the allocation idiom return, where the lanes read it
+/// ([`super::by_hash::OWN_SLOTS`]): the old value a `buffer_atomic_add` gives the lane that ran
+/// it, and the phi that joins it with the other lanes' register.
+fn reserved(p: &Program) -> HashSet<Value> {
+    let mut out: HashSet<Value> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.insts)
+        .filter(|i| i.name() == "buffer_atomic_add")
+        .flat_map(|i| i.writes.iter().map(|w| w.1))
+        .collect();
+    let joined: Vec<Value> = p
+        .blocks
+        .iter()
+        .flat_map(|b| &b.phis)
+        .filter(|phi| phi.args.iter().any(|a| out.contains(a)))
+        .map(|phi| phi.value)
+        .collect();
+    out.extend(joined);
+    out
+}
+
 /// The mode of a group barrier the translation adds (host waves meeting):
 /// a wait for the group with a shared-memory fence.
 const MEETING_MODE: u32 = 1 | 8;
@@ -3033,10 +3058,12 @@ impl<'a> Lower<'a> {
             Some((_, false, all)) if !LOCAL_WAVES.get() && MADE.get() => super::made::find(p, x.st, all),
             _ => Default::default(),
         };
+        let own_bases = (LOCAL_WAVES.get() && super::by_hash::current_lowering().own_slots).then(|| reserved(p));
         Lower {
             s,
             x,
             bad,
+            own_bases,
             lane_fail: HashMap::new(),
             vals: HashMap::new(),
             floats: HashMap::new(),
@@ -4874,13 +4901,17 @@ impl<'a> Lower<'a> {
                 let bit = self.boolean(m, at);
                 self.balloting.remove(&lo);
                 let bit = bit?;
-                let i32t = self.s.t.i32;
-                let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
-                let r = self
-                    .s
-                    .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
-                self.s.flags |= flags::WAVE_OPS;
-                let mut xy = (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1));
+                let mut xy = if self.own_bases.is_some() {
+                    self.own_ballot(at, bit)
+                } else {
+                    let i32t = self.s.t.i32;
+                    let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+                    let r = self
+                        .s
+                        .op(at, "waveActiveBallot", Attr::NoUnwind, four, 116, &[bit]);
+                    self.s.flags |= flags::WAVE_OPS;
+                    (self.s.m.extract(at, r, 0), self.s.m.extract(at, r, 1))
+                };
                 if self.exchange.is_some() {
                     // a host wave's ballot is its half's 32 bits: the halves exchange them
                     let b = self.def_block.get(&lo).copied();
@@ -4900,6 +4931,17 @@ impl<'a> Lower<'a> {
             }
         };
         Ok(if high { y } else { x })
+    }
+
+    /// The ballot of a wave that is this lane alone ([`super::by_hash::OWN_SLOTS`]): its own
+    /// bit, where `bit` holds. The lane is then its wave's first, the count is one and no lane
+    /// is below it.
+    fn own_ballot(&mut self, at: usize, bit: V) -> (V, V) {
+        let (one, z, k31) = (self.s.m.i32(1), self.s.m.i32(0), self.s.m.i32(31));
+        let cl = self.console_lane();
+        let k = self.s.m.bin(at, Bin::And, cl, k31);
+        let own = self.s.m.bin(at, Bin::Shl, one, k);
+        (self.s.m.select(at, bit, own, z), z)
     }
 
     // ---- operands ----
@@ -11321,6 +11363,14 @@ impl<'a> Lower<'a> {
                 };
                 let made = inst.read(Reg::V(reg)).and_then(|x| self.free.get(&x).copied()).expect("checked");
                 int(self, made)
+            }
+            "v_readfirstlane_b32"
+                if matches!(v.src.first(), Some(&Operand::Vector { reg, .. })
+                    if inst.read(Reg::V(reg)).zip(self.own_bases.as_ref()).is_some_and(|(x, o)| o.contains(&x))) =>
+            {
+                // Each lane reserved its own slots (`by_hash::OWN_SLOTS`): the base is its own.
+                let a = s(self, 0)?;
+                int(self, a)
             }
             "v_readfirstlane_b32" => {
                 let a = s(self, 0)?;
