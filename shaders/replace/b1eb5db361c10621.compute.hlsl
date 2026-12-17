@@ -96,6 +96,7 @@
 // - the 4 x F32 type of each typed view and the raw view of the tile records are the translation's.
 
 #include "view_heap_layout.hlsli"
+#include "shadow_mask_byte.hlsli"
 
 static uint _167;
 
@@ -417,7 +418,7 @@ void comp_main()
     uint _1079 = _925 ? _1068 : _78;
     if (_925)
     {
-        heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1076, _1074)] = float4(asfloat(_1069), asfloat(_1079), asfloat(_1078), asfloat(_1077));
+        heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1076, _1074)] = asfloat(shadow_mask_lit(_1068)).xxxx;
     }
     bool _1102 = !_925;
     float _1103 = asfloat(_856);
@@ -1555,7 +1556,7 @@ void comp_main()
     uint _5377 = ((_1102 ? ((3u < _5369) ? 3u : _5369) : _5349) << 6u) | (_1102 ? uint(asfloat(_1102 ? asuint(mad(63.0f, asfloat(_1102 ? asuint(sqrt(asfloat(_5349))) : _5303), 0.5f)) : _5303)) : _5303);
     if (_1102)
     {
-        heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1102 ? (_328 + _1078) : _328, _1102 ? (_1077 + _1079) : _5349)] = float4(asfloat(_1102 ? _5377 : _5303), asfloat(_1102 ? _5377 : _1079), asfloat(_1102 ? _5377 : _1078), asfloat(_1102 ? _5377 : _1077));
+        heap_RWTexture2D_float4(min(tl_1_288, NULL_SLOT))[uint2(_1102 ? (_328 + _1078) : _328, _1102 ? (_1077 + _1079) : _5349)] = asfloat(shadow_mask_lit(_5377)).xxxx;
     }
 }
 
